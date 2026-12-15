@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stars Desk — Medicare Advantage Star Ratings</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231e3a5f'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' fill='white' font-family='sans-serif'%3ES%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="#/atlas">
+    <span class="brand-mark">Stars Desk</span>
+    <span class="brand-sub">Medicare Advantage Star Ratings</span>
+  </a>
+  <div class="finder">
+    <label class="finder-label" for="q">Search</label>
+    <input id="q" type="search" autocomplete="off" placeholder="Contract ID, plan name, or parent" aria-label="Search by contract ID, plan name, or parent organization" role="combobox" aria-expanded="false" aria-controls="qlist">
+    <ul id="qlist" class="qlist" role="listbox" hidden></ul>
+  </div>
+  <button type="button" id="copylink" class="ghost">Copy link</button>
+</header>
+<nav class="tabs" aria-label="Views">
+  <a href="#/atlas" data-view="atlas">Atlas</a>
+  <a href="#/directory" data-view="directory">Directory</a>
+  <a href="#/contract" data-view="contract">Contract</a>
+  <a href="#/compare" data-view="compare">Compare</a>
+  <a href="#/rule" data-view="rule">2030 rule</a>
+  <a href="#/about" data-view="about">About</a>
+</nav>
+<main id="main"></main>
+<footer class="foot">
+  <p>Public CMS files only. 2029 outlook and 2030 proposed-rule figures are projections, not official Star Ratings. County enrollment is the October 2026 report; cells of 10 or fewer members are suppressed.</p>
+</footer>
+<script src="assets/sim.js"></script>
+<script src="data/geo.js"></script>
+<script src="data/site.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -1271,6 +1271,7 @@
       "</tbody></table></div>" + (losers.length > 40 ? "<p class='muted small'>Largest 40 by members. The CSV has all " + losers.length + ".</p>" : "") + srcLine("CMS 2027 Star Ratings data tables; Stars Desk 2030 projection. Diamond eligibility from CMS December 2026 plan-level enrollment and the CY2027 landscape.") + "</div>";
 
     const sm = document.getElementById("sm");
+    bindStateSelect("sstate", "spar");
     sm.value = state.starsMetric;
     sm.addEventListener("change", e => { state.starsMetric = e.target.value; render(false); });
     bindSort();
@@ -1289,7 +1290,7 @@
   function starsParentSection() {
     const ab = state.ruleState;
     const st = S.states[ab];
-    if (!st) return '<div class="card mt empty" id="spar"><b>Parent organizations by state.</b> <span class="muted">Select a state on the map or in the table to see each parent organization’s rating and bonus under today’s and the proposed Star Ratings.</span></div>';
+    if (!st) return '<div class="card mt pickstate-card" id="spar"><div class="kicker">Parent organizations by state</div><h2 class="pickstate-h">Choose a state to compare its parent organizations under the proposed Star Ratings</h2><p>Pick a state below, or click one on the map or in the table above, to see each parent organization’s rating and bonus today and under the proposed Star Ratings.</p><label class="pickstate-label">State ' + stateSelectHtml("sstate", "") + "</label></div>";
     const rows = S.units.filter(u => u.st === ab).slice().sort((a, b) => b.mem - a.mem);
     const csv = [["Parent", "Contracts", "Members", "Stars today", "Stars 2030", "Bonus today", "Bonus 2030"]];
     rows.forEach(u => csv.push([u.parent, u.ids.join(" "), u.mem, u.s27, u.s30, u.d27, u.d30]));
@@ -1472,6 +1473,7 @@
       r.addEventListener("click", e => { if (e.target.closest("a")) return; go(); });
       r.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
     });
+    bindStateSelect("dstate", "dpar");
     const ps = document.getElementById("dparent");
     if (ps) ps.addEventListener("change", () => { state.diaParent = ps.value; render(false); const el = document.getElementById("pdrill"); if (el) el.scrollIntoView({ block: "start" }); });
     main.querySelectorAll("tr[data-rs2]").forEach(r => r.addEventListener("click", () => { state.ruleState = r.dataset.rs2; render(false); const el = document.getElementById("dpar"); if (el) el.scrollIntoView({ block: "start" }); }));
@@ -1502,37 +1504,75 @@
     }
     return html + "</tbody></table>";
   }
+  function stateSelectHtml(id, cur) {
+    const list = Object.values(S.states).filter(x => S.units.some(u => u.st === x.st)).sort((a, b) => a.name.localeCompare(b.name));
+    return '<select id="' + id + '" class="statepick"><option value="">Choose a state…</option>' + list.map(x => '<option value="' + x.st + '"' + (x.st === cur ? " selected" : "") + ">" + esc(x.name) + "</option>").join("") + "</select>";
+  }
+  function bindStateSelect(id, target) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("change", () => { state.ruleState = el.value; render(false); const t = document.getElementById(target); if (t) t.scrollIntoView({ block: "start" }); });
+  }
+  function cohortRankTable(ab, cohort, scen, here, opt) {
+    const us = DU.filter(u => u.st === ab && u.cohort === cohort);
+    if (!us.length) return "";
+    const rows = us.map(u => {
+      const out = cohort === "D" && opt;
+      const s = scen ? (scen.units[u.i] || scen.units[String(u.i)] || null) : unitSim(u);
+      const scored = !out && u.elig && s && s[10] != null;
+      return { u, s, out, scored, dia: scored ? s[10] : null };
+    });
+    rows.sort((a, b) => (b.scored - a.scored) || ((b.dia || 0) - (a.dia || 0)) || b.u.mem - a.u.mem);
+    let lastDia = null, lastRank = 0, n = 0;
+    const body = rows.map(r => {
+      let rk = "—";
+      if (r.scored) {
+        n++;
+        const rank = (lastDia != null && Math.abs(r.dia - lastDia) < 1e-9) ? lastRank : n;
+        lastDia = r.dia; lastRank = rank;
+        rk = "<b>" + rank + "</b>";
+      }
+      const u = r.u, s = r.s;
+      const idl = u.ids.map(([id, m, sp]) => "<a href='#/contract/" + id + "'>" + id + "</a>" + (sp ? "<sup title='D-SNP piece split from a mixed contract; new contract number under § 516.150(b)(2); assumed to score like the parent contract'>split</sup>" : "") + " <span class='muted'>(" + num(m) + ")</span>").join(", ");
+      const note = r.out ? "<div class='muted'>Opted out; stays on Star Ratings</div>" : !u.elig ? "<div class='muted'>Low enrollment or too few measures: not ranked; fixed +3.5 points</div>" : "";
+      const range = r.scored && s[8] != null ? (s[8] === s[9] ? String(s[8]) : s[8] + "–" + s[9]) : "—";
+      const adv = r.out ? u.d30 : s ? s[5] : u.d30;
+      return "<tr><td class='r rankcell'>" + rk + "</td><td><b>" + esc(u.parent) + "</b> " + note + "<div class='muted'>" + idl + " · <a href='#' data-goparent='" + esc(u.parent.trim()) + "'>all states</a></div></td><td class='r'>" + num(u.mem) + "</td>" +
+        "<td class='r'>" + (r.scored ? "<b>" + s[10].toFixed(2) + "</b>" : "—") + "</td><td class='r'>" + (here ? range : range) + "</td>" +
+        "<td class='r'>" + (r.out ? u.q30.toFixed(1) : s ? s[1].toFixed(1) + (s[2] !== s[3] ? " <span class='muted'>(" + s[2].toFixed(1) + "–" + s[3].toFixed(1) + ")</span>" : "") : "—") + "</td>" +
+        "<td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td><td class='r'>" + money(u.d27) + "</td><td class='r'>" + money(u.d30) + " <span class='" + clsChg(u.d30 - u.d27) + "'>" + fmtChg(chg(u.d30, u.d27)) + "</span></td>" +
+        "<td class='r'><b>" + money(adv) + "</b> <span class='" + clsChg(adv - u.d27) + "'>" + fmtChg(chg(adv, u.d27)) + "</span></td></tr>";
+    }).join("");
+    const label = cohort === "D" ? "D-SNP cohort" : "General Enrollment cohort";
+    const csv = [["Rank", "Parent", "Members", "Diamond", "In-state rank across draws", "Points", "Stars today", "Stars 2030", "Bonus today", "Bonus 2030", "If picked"]];
+    rows.forEach((r, i) => csv.push([r.scored ? i + 1 : "", r.u.parent, r.u.mem, r.dia == null ? "" : r.dia, r.s && r.s[8] != null ? r.s[8] + "-" + r.s[9] : "", r.s ? r.s[1] : "", r.u.s27, r.u.s30, r.u.d27, r.u.d30, r.s ? Math.round(r.s[5]) : ""]));
+    return '<div class="card mt"><div class="mh"><div><div class="kicker">' + label + '</div><h3>' + rows.length + " parent organizations, ranked by Diamond score</h3></div>" + csvBtn(downloadName("diamond-" + ab + "-" + cohort), csv) + "</div>" +
+      "<div class='tw'><table><thead><tr><th class='r'>Rank</th><th>Parent organization</th><th class='r'>Members</th><th class='r'>Diamond</th><th class='r'>Rank range across draws</th><th class='r'>Points (5th–95th)</th><th class='r'>Stars today → 2030</th><th class='r'>Bonus today</th><th class='r'>2030 Star Ratings</th><th class='r'>" + (here ? "Your scenario" : "If picked, average") + "</th></tr></thead><tbody>" + body + "</tbody></table></div></div>";
+  }
   function diaParentSection(scenario) {
     const ab = state.ruleState;
     const st = S.states[ab];
-    if (!st) return '<div class="card mt empty" id="dpar"><b>Parent organizations by state.</b> <span class="muted">Select a state on the map or in the table to see each parent organization’s cohorts, Diamond scores, in-state rank, and bonus today, under 2030 Star Ratings, and if the state is picked.</span></div>';
-    const rows = S.units.filter(u => u.st === ab).slice().sort((a, b) => b.mem - a.mem);
+    if (!st) return '<div class="card mt pickstate-card" id="dpar"><div class="kicker">Parent organization rankings by state</div>' +
+      '<h2 class="pickstate-h">Choose a state to see how its parent organizations rank under Diamond Ratings</h2>' +
+      "<p>Pick a state below, or click one on the map or in the table above. You’ll see its parent organizations ranked from highest to lowest within each cohort (General Enrollment and D-SNP), with Diamond scores, in-state rank, and the bonus today, under the proposed 2030 Star Ratings, and if the state is picked for ADVaNCE MA.</p>" +
+      '<label class="pickstate-label">State ' + stateSelectHtml("dstate", "") + "</label></div>";
     const here = scenario && state.pick.indexOf(ab) >= 0;
-    const csv = [["Parent", "Cohort", "Contracts", "Members", "Stars today", "Stars 2030", "Bonus today", "Bonus 2030", "ADVaNCE average dollars", "ADVaNCE points", "Diamond", "Scored"]];
-    let t27 = 0, t30 = 0, tA = 0;
-    const body = rows.map((u, ix) => {
-      t27 += u.d27; t30 += u.d30;
-      const adv = st.eligible ? psAdvance(u.parent, ab, here ? scenario : null) : null;
-      if (adv != null) tA += adv;
-      const key = u.parent.trim() + "|" + ab;
-      const us = dByPS[key] || [];
-      us.forEach(x => { const s = here ? (scenario.units[x.i] || null) : unitSim(x); csv.push([u.parent, COH[x.cohort], x.ids.map(i => i[0]).join(" "), x.mem, x.s27, x.s30, x.d27, x.d30, s ? Math.round(s[5]) : "", s ? s[1] : "", s && s[10] != null ? s[10] : "", x.elig ? "yes" : "no"]); });
-      if (DREST[key] && DREST[key].mem > 0) csv.push([u.parent, "Outside the model", "", DREST[key].mem, "", "", DREST[key].d27, DREST[key].d30, DREST[key].d30, "", "", ""]);
-      const cohTags = us.map(x => "<span class='tag " + (x.cohort === "D" ? "tag-d" : "tag-g") + "'>" + (x.cohort === "D" ? "D-SNP" : "General") + "</span>").join("") + (DREST[key] && DREST[key].mem > 0 ? "<span class='tag tag-x'>Outside</span>" : "");
-      return '<tr class="prow click" data-r="' + ix + '" tabindex="0" aria-expanded="false"><td><b>' + esc(u.parent) + "</b> " + cohTags + "<div class='muted'>" + u.ids.map(id => "<a href='#/contract/" + id + "'>" + id + "</a>").join(", ") + " · <a href='#' data-goparent='" + esc(u.parent.trim()) + "'>all states</a></div></td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td><td class='r'>" + money(u.d27) + "</td><td class='r'>" + money(u.d30) + " <span class='" + clsChg(u.d30 - u.d27) + "'>" + fmtChg(chg(u.d30, u.d27)) + "</span></td><td class='r'>" + (adv == null ? "—" : "<b>" + money(adv) + "</b> <span class='" + clsChg(adv - u.d27) + "'>" + fmtChg(chg(adv, u.d27)) + "</span>") + "</td></tr>" +
-        '<tr data-d="' + ix + '" hidden><td colspan="6" class="drawer">' + cohortRows(u.parent, ab, here ? scenario : null) + "</td></tr>";
-    }).join("");
+    const opt = state.optOut.indexOf(ab) >= 0;
+    const rows = S.units.filter(u => u.st === ab);
     const a = advOf(ab);
     const coh = stateCohort(ab);
-    return '<div class="sect" id="dpar"><div class="kicker">Parent organizations · ' + esc(st.name) + "</div><h2>" + esc(st.name) + ": " + rows.length + " parent organizations compete in " + (coh.d ? "two cohorts" : "one cohort") + "</h2></div>" +
+    const rest = Object.entries(DREST).filter(([k, r]) => k.slice(k.lastIndexOf("|") + 1) === ab && r.mem > 0);
+    const restHtml = rest.length ? "<p class='muted small mt-s'>Outside the model (ineligible plans, which stay on Star Ratings): " + rest.map(([k, r]) => esc(k.slice(0, k.lastIndexOf("|"))) + " (" + num(r.mem) + " members)").join(", ") + ".</p>" : "";
+    return '<div class="sect" id="dpar"><div class="kicker">Parent organization rankings · ' + esc(st.name) + "</div><div class='mh'><h2>" + esc(st.name) + ": " + rows.length + " parent organizations compete in " + (coh.d ? "two cohorts" : "one cohort") + "</h2><label class='inline pickstate-label'>Change state " + stateSelectHtml("dstate", ab) + "</label></div></div>" +
       '<div class="kpis">' + kpi("Bonus today", moneyFull(st.d27), st.parents + " parents · " + num(st.mem) + " members") +
       kpi("2030 Star Ratings, not picked", moneyFull(st.d30), "<span class='" + clsChg(chg(st.d30, st.d27)) + "'>" + fmtChg(chg(st.d30, st.d27)) + "</span> vs today") +
       kpi(here ? "Your scenario (picked)" : "If picked, simulation average", here ? moneyFull(scenario.states[ab] ? scenario.states[ab][1] : null) : a ? moneyFull(a.mean) : "—", here ? "One draw" : a ? money(a.p5) + " – " + money(a.p95) : "Not eligible") +
-      kpi("Chance picked", st.eligible ? (100 * st.pick[0] / st.pick[1]).toFixed(1) + "%" : "—", pickLabel(st) + (state.optOut.indexOf(ab) >= 0 ? " · D-SNPs opted out" : "")) + "</div>" +
-      '<div class="card mt"><div class="mh"><h3>Select a row to see its cohorts, Diamond score, and in-state rank</h3>' + csvBtn(downloadName("diamond-" + ab), csv) + "</div><div class='tw'><table><thead><tr><th>Parent organization</th><th class='r'>Members</th><th class='r'>Stars today → 2030</th><th class='r'>Bonus today</th><th class='r'>2030 Star Ratings</th><th class='r'>" + (here ? "Your scenario" : "If picked, average") + "</th></tr></thead><tbody>" + body +
-      "</tbody><tfoot><tr><td><b>All parent organizations</b></td><td class='r'><b>" + num(st.mem) + "</b></td><td></td><td class='r'><b>" + money(t27) + "</b></td><td class='r'><b>" + money(t30) + "</b></td><td class='r'><b>" + (st.eligible ? money(tA) : "—") + "</b></td></tr></tfoot></table></div>" +
-      "<p class='muted small'>Members: General Enrollment " + num(coh.g) + " · D-SNP " + num(coh.d) + " · outside the model " + num(coh.x) + ". Within a state and cohort, three or more scored organizations are spread from 0 to 5 bonus points; two organizations split or tie depending on how close their Diamonds are; a lone organization gets 5 points if it is at or above the cohort’s enrollment-weighted average across picked states (§ 516.230(b)). Fewer than 500 members in a cohort and state is low enrollment (§ 516.5): fixed +3.5 points. Ineligible plans keep the 2030 Star Ratings bonus.</p>" +
-      srcLine("Stars Desk simulation; " + RULE_CITE + "; CMS 2027 Star Ratings; CMS enrollment Oct and Dec 2026.") + "</div>";
+      kpi("Chance picked", st.eligible ? (100 * st.pick[0] / st.pick[1]).toFixed(1) + "%" : "—", pickLabel(st) + (opt ? " · D-SNPs opted out" : "")) + "</div>" +
+      cohortRankTable(ab, "G", here ? scenario : null, here, opt) +
+      cohortRankTable(ab, "D", here ? scenario : null, here, opt) +
+      restHtml +
+      "<p class='muted small'>Rank 1 is the highest Diamond score in the cohort. Ranks use each organization’s average Diamond score " + (here ? "in your scenario" : "across the draws in which the state is picked") + "; the “Rank range across draws” column shows how far its rank moved from draw to draw, because Diamond scores are rescaled against whichever 12 states are picked. Organizations with the same Diamond score share a rank. Within a state and cohort, three or more scored organizations are spread from 0 to 5 bonus points; two organizations split or tie depending on how close their Diamonds are; a lone organization gets 5 points if it is at or above the cohort’s enrollment-weighted average across picked states (§ 516.230(b)). Fewer than 500 members in a cohort and state is low enrollment (§ 516.5): fixed +3.5 points. Ineligible plans keep the 2030 Star Ratings bonus.</p>" +
+      srcLine("Stars Desk simulation; " + RULE_CITE + "; CMS 2027 Star Ratings; CMS enrollment Oct and Dec 2026.");
   }
   function parentDrill(scenario) {
     const opts = Object.keys(DPI).map(p => { let m = 0; S.units.forEach(u => { if (u.parent.trim() === p) m += u.mem; }); return [p, m]; }).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);

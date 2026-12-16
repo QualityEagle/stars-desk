@@ -9,8 +9,11 @@ Tabs: Atlas, Directory (tick up to six contracts and choose "Compare selected"),
 ```
 DATA=/path/to/cms python3 tools/build_diamond.py   # writes data/diamond_base.json (not committed)
 node tools/run_published.js                         # writes data/diamond.js (10,000 draws, seed 2026)
+DATA=/path/to/cms python3 tools/build_rates.py      # writes data/rates.js (contract-state county benchmarks)
 ```
 
-`DATA` must hold the unzipped CMS files: Monthly Enrollment by CPSC (December 2026), SNP Comprehensive Report (December 2026), and the CY2027 MA Landscape (December 2026 release).
+`DATA` must hold the unzipped CMS files: Monthly Enrollment by CPSC (December 2026), SNP Comprehensive Report (December 2026), the CY2027 MA Landscape (December 2026 release), and the CY2027 MA Rate Book (rates/rb/CSV/CountyRate2027.csv).
+
+Rebate dollars are estimates: rebate share x max(0, benchmark - bid) x members x 12, with the bid set by an adjustable bid-to-benchmark ratio (default 77%, MedPAC July 2026 Data Book, Chart 9-7).
 
 All projections are illustrative and based on a proposed rule. No employer or member data is used.

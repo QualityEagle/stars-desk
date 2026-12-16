@@ -276,3 +276,32 @@ details.grp summary { cursor: pointer; font-weight: 600; }
 .pickstate-label { font-weight: 600; color: var(--navy); }
 select.statepick { font-size: 16px; padding: 8px 12px; margin-left: 6px; min-width: 260px; border: 1px solid var(--navy); border-radius: 6px; background: #fff; }
 .rankcell { font-size: 16px; color: var(--navy); width: 52px; }
+
+/* ---- Footnotes, glossary, rebate estimate ---- */
+sup.fn { font-size: 10px; line-height: 0; margin-left: 1px; font-weight: 600; text-transform: none; letter-spacing: 0; }
+sup.fn a { color: var(--navy2); text-decoration: none; padding: 0 1px; border-radius: 3px; }
+sup.fn a:hover, sup.fn a:focus-visible { background: #e8eef7; text-decoration: underline; }
+th sup.fn a { color: inherit; }
+.notes ol { margin: 6px 0 0; padding-left: 22px; columns: 2; column-gap: 36px; font-size: 12.5px; color: var(--ink2); }
+.notes li { break-inside: avoid; margin: 0 0 7px; line-height: 1.45; border-radius: 4px; transition: background .4s; }
+.notes li b { color: var(--ink); }
+.notes li.hl { background: #fff3c4; }
+.notes li:focus { outline: none; }
+.gloss { margin: 0; display: grid; grid-template-columns: minmax(150px, 220px) 1fr; gap: 6px 20px; font-size: 13px; }
+.gloss dt { font-weight: 600; color: var(--ink); }
+.gloss dd { margin: 0; color: var(--ink2); }
+.rebcard { border-top: 3px solid var(--gold); }
+.rebcard h3 { margin-top: 2px; }
+.rebctl { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 18px 32px; margin: 8px 0 6px; }
+.bidbox label { font-size: 12px; font-weight: 600; color: var(--ink2); }
+.bidrow { display: flex; align-items: center; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
+.bidrow input[type=range] { width: 320px; max-width: 60vw; accent-color: var(--navy); }
+.bidnum input { width: 76px; padding: 5px 8px; border: 1px solid var(--line2); border-radius: 6px; text-align: right; font-weight: 600; }
+.dvcap { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+.dvcap b { color: var(--ink2); font-weight: 600; }
+.thsub { font-size: 10px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--muted); }
+.kpi-unit { font-size: 13px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+@media (max-width: 900px) { .notes ol { columns: 1; } .gloss { grid-template-columns: 1fr; } .bidrow input[type=range] { width: 200px; } }
+@media print { sup.fn a { color: inherit; } .rebctl { display: none; } }
+
+.nw { white-space: nowrap; }

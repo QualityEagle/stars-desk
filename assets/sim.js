@@ -12,6 +12,8 @@
  *   scored = 1 when the parent-cohort-state is Diamond-scored; 0 (low enrollment
  *   or too few measures) receives a fixed +3.5 points and a 65% rebate.
  *   cohort = 0 General Enrollment, 1 D-SNP.
+ * Each unit result also carries [11] = [[points, rebate %, draws], ...], the joint
+ * distribution used for the rebate-dollar estimate (bid held fixed, so it is not linear).
  * Members outside the model (EGWP, I-SNP, MSA, regional PPO, and D-SNPs in a state
  * that opted out) keep their 2030 Star Rating bonus. SD.base30 and SD.base30P
  * already include them, and SD.rest30[state] carries their dollars for state totals.
@@ -41,7 +43,7 @@ function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
     const x = (b.length - 1) * p, lo = Math.floor(x), hi = Math.ceil(x);
     return b[lo] + (b[hi] - b[lo]) * (x - lo);
   };
-  const acc = U.map(() => ({ pts: [], usd: [], reb: [], dia: 0, rmin: 1e9, rmax: 0 }));
+  const acc = U.map(() => ({ pts: [], usd: [], reb: [], dia: 0, rmin: 1e9, rmax: 0, pr: new Map() }));
   const stAcc = {};
   const NP = SD.parents.length;
   const parentMem = new Float64Array(NP);
@@ -165,6 +167,8 @@ function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
       tot += usd - u[5];
       const a = acc[i];
       a.pts.push(pts[k]); a.usd.push(usd); a.reb.push(reb[k]);
+      const pk = pts[k].toFixed(1) + "|" + reb[k];
+      a.pr.set(pk, (a.pr.get(pk) || 0) + 1);
       if (!isNaN(dia[k]) && ok[k]) a.dia += dia[k];
       if (!isNaN(rank[k])) { a.rmin = Math.min(a.rmin, rank[k]); a.rmax = Math.max(a.rmax, rank[k]); }
       stDraw[u[1]] += usd;
@@ -209,7 +213,8 @@ function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
       r0(pct(a.usd, .95)),
       a.rmax ? a.rmin : null,
       a.rmax || null,
-      U[i][3] ? r0(a.dia / m, 2) : null
+      U[i][3] ? r0(a.dia / m, 2) : null,
+      [...a.pr].map(([k, n]) => { const [p, r] = k.split("|"); return [+p, +r, n]; })
     ];
   });
   Object.entries(stAcc).forEach(([st, a]) => {

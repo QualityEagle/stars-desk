@@ -17,9 +17,25 @@
   const byFips = {};
   contracts.forEach(c => (c.fips || []).forEach(f => { (byFips[f] = byFips[f] || []).push(c.id); }));
   const unitBy = {};
-  S.units.forEach(u => { unitBy[u.parent + "|" + u.st] = u; });
+  S.units.forEach(u => { unitBy[u.parent.trim() + "|" + u.st] = u; });
   const BENCH = S.meta.benchmark;
   const BM = BENCH * 12 / 100;
+
+  // ---- ADVaNCE MA Diamond data (data/diamond.js) ----
+  const DM = window.DIAMOND || null;
+  const DU = DM ? DM.units : [];
+  const DSD = DM ? DM.simdata : S.simdata;
+  const DREST = DM ? DM.rest : {};
+  const DCON = DM ? DM.contracts : {};
+  const COH = { G: "General Enrollment", D: "D-SNP" };
+  const dByPS = {};
+  DU.forEach(u => { const k = u.parent.trim() + "|" + u.st; (dByPS[k] = dByPS[k] || []).push(u); });
+  const DPI = {};
+  DSD.parents.forEach((p, i) => { DPI[p.trim()] = i; });
+  const ELIG_STATES = Object.values(S.states).filter(s => s.eligible).map(s => s.st).sort();
+  const BUCKET = { G: "HMO / local PPO / PFFS", C: "C-SNP", D: "D-SNP", E: "Employer (EGWP)", I: "I-SNP", M: "MSA", R: "Regional PPO", O: "Other" };
+  const RULE_CITE = "CMS-4214-P2, FR Doc. 2026-23960";
+  const RULE_URL = "https://www.federalregister.gov/d/2026-23960";
   const EDGES = [3, 3.5, 3.75, 4, 4.25, 4.5];
   const STAR_LABS = ["3.00 or less", "3.01–3.50", "3.51–3.75", "3.76–4.00", "4.01–4.25", "4.26–4.50", "Above 4.50"];
   const LENS = {
@@ -41,20 +57,24 @@
     domain: "HEDIS",
     oppTarget: "4",
     oppAll: false,
-    ruleMetric: "p30",
-    ruleState: "NY",
+    starsMetric: "p30",
+    diaMetric: "adv",
+    ruleState: "",
     ruleSort: { k: "mem", d: -1 },
     simRun: null,
-    simLabel: "Published draw: 10,000 simulations, seed 2026",
+    simLabel: "Published draw: 10,000 simulations, seed 2026, no D-SNP opt-outs",
     simBusy: false,
+    optOut: [],
     pick: [],
+    diaParent: "",
     compareKind: "contracts",
-    compareIds: [],
-    compareParents: [],
+    dirSel: [],
+    dirCompare: false,
     dirQ: "",
     dirScope: "all",
     dirStar: "",
     dirState: "",
+    dirClass: "",
     advState: {}
   };
 
@@ -93,7 +113,8 @@
   function fmtChg(x) {
     if (x == null || !isFinite(x)) return "—";
     const p = Math.round(x * 100);
-    return (p > 0 ? "+" : "") + p + "%";
+    if (Math.abs(p) >= 1000) return p > 0 ? ">+999%" : "<−999%";
+    return (p > 0 ? "+" : p < 0 ? "−" : "") + Math.abs(p) + "%";
   }
   function clsChg(x) { return x == null ? "" : x < 0 ? "neg" : x > 0 ? "pos" : ""; }
   function pool() { return state.scope === "all" ? contracts : local; }
@@ -127,22 +148,79 @@
     if (!st.eligible) return "Not eligible";
     return "Group " + st.group + " · " + (100 * st.pick[0] / st.pick[1]).toFixed(1) + "%";
   }
+  function curSim() { return state.simRun || (DM ? DM.sim : null); }
   function unitSim(u) {
-    if (!u) return null;
-    if (state.simRun) return state.simRun.units[u.i] || state.simRun.units[String(u.i)] || null;
-    return u.sim || null;
+    const r = curSim();
+    if (!u || !r) return null;
+    return r.units[u.i] || r.units[String(u.i)] || null;
   }
   function advOf(ab) {
-    if (state.simRun && state.simRun.states[ab]) {
-      const s = state.simRun.states[ab];
-      return { n: s[0], mean: s[1], p5: s[2], p95: s[3] };
-    }
-    const s = S.states[ab];
-    return s && s.adv != null ? { n: s.advDraws, mean: s.adv, p5: s.advP5, p95: s.advP95 } : null;
+    const r = curSim();
+    const s = r && r.states[ab];
+    return s ? { n: s[0], mean: s[1], p5: s[2], p95: s[3] } : null;
   }
   function natNow() {
-    if (state.simRun) return state.simRun.nat;
-    return S.meta.national;
+    const r = curSim();
+    return r ? r.nat : S.meta.national;
+  }
+  function dClass(id) {
+    const d = DCON[id];
+    if (!d) return { key: "na", label: "Not a local MA contract", treat: "Outside the Diamond simulation", out: true };
+    const mix = d.mix || {};
+    const has = b => (mix[b] || 0) > 0;
+    const parts = [];
+    if (has("G") || has("C")) parts.push("General");
+    if (has("D")) parts.push("D-SNP");
+    if (has("E")) parts.push("EGWP");
+    if (has("I")) parts.push("I-SNP");
+    if (has("M")) parts.push("MSA");
+    if (has("R")) parts.push("Regional PPO");
+    if (d.egwp27) return { key: "egwp27", label: "Employer-only from 2027", treat: "Out of Diamond. No individual plans in the CY2027 landscape, and employer plans remain, so treated as an EGWP contract (§ 516.100(b)(2)(iv)).", out: true };
+    if (d.cls === "egwp") return { key: "egwp", label: "Employer-only (EGWP)", treat: "Out of Diamond. EGWPs are ineligible (§ 516.100(b)(2)(iv)), so the whole contract drops out.", out: true };
+    if (d.cls === "dsnp") return { key: "dsnp", label: "D-SNP only", treat: "D-SNP cohort.", out: false };
+    if (d.cls === "general") return { key: "general", label: "General Enrollment only", treat: "General Enrollment cohort.", out: false };
+    if (d.cls === "ineligible") return { key: "inel", label: "Ineligible plan types only", treat: "Out of Diamond. " + parts.join(" + ") + " plans are ineligible (§ 516.100(b)(2)).", out: true };
+    if (d.cls === "unknown") return { key: "unknown", label: "No published plan cells", treat: "Treated as General Enrollment. No plan-level cell above 10 members to classify.", out: false };
+    const gen = has("G") || has("C"), ds = has("D");
+    return {
+      key: "mixed", label: "Mixed: " + parts.join(" + "),
+      treat: gen && ds ? "Split into a General Enrollment piece and a D-SNP piece with a new contract number (§ 516.150(b)(2)). Both pieces are assumed to score like the parent contract. Ineligible plans come out of the weights."
+        : gen ? "General Enrollment cohort. Ineligible plans (" + parts.filter(p => p !== "General").join(", ") + ") come out of the weights."
+          : ds ? "D-SNP cohort. Ineligible plans come out of the weights." : "Out of Diamond.",
+      out: !gen && !ds
+    };
+  }
+  function mixText(id) {
+    const d = DCON[id];
+    if (!d || !d.mix || !Object.keys(d.mix).length) return "—";
+    return Object.entries(d.mix).sort((a, b) => b[1] - a[1]).map(([b, n]) => BUCKET[b] + " " + num(n)).join(" · ");
+  }
+  function classPill(id) {
+    const k = dClass(id);
+    const cls = k.out ? "warn" : k.key === "mixed" ? "" : "ok";
+    return "<span class='pill " + cls + "' title='" + esc(k.treat) + "'>" + esc(k.label) + "</span>";
+  }
+  function psAdvance(parent, ab, scen) {
+    const key = parent.trim() + "|" + ab;
+    const us = dByPS[key] || [];
+    const opt = state.optOut.indexOf(ab) >= 0;
+    let tot = 0;
+    us.forEach(u => {
+      if (u.cohort === "D" && opt) { tot += u.d30; return; }
+      const s = scen ? (scen.units[u.i] || scen.units[String(u.i)] || null) : unitSim(u);
+      tot += s ? s[5] : u.d30;
+    });
+    const r = DREST[key];
+    if (r) tot += r.d30;
+    return tot;
+  }
+  function srcLine(text) { return "<p class='srcline'>Source: " + text + "</p>"; }
+  function limitsPanel(title, items, open) {
+    return '<section class="limits" aria-label="Limitations"><div class="limits-h"><span class="limits-tag">Limitations</span><h2>' + esc(title) + "</h2></div>" +
+      '<ul class="limits-list">' + items.map(([h, t]) => "<li><b>" + esc(h) + ".</b> " + t + "</li>").join("") + "</ul></section>";
+  }
+  function kpi(label, value, sub, tone) {
+    return '<div class="kpi' + (tone ? " " + tone : "") + '"><span class="kpi-l">' + label + '</span><b class="kpi-v">' + value + '</b><span class="kpi-s">' + (sub || "") + "</span></div>";
   }
 
   const csvStore = {};
@@ -369,11 +447,12 @@
       mt += w;
       if (c.ov27 >= 4) m4 += w;
     });
-    const ny = nyLocal();
+    let nws = 0, nwt = 0;
+    local.forEach(c => { if (c.ov27 != null && c.mem) { nws += c.ov27 * c.mem; nwt += c.mem; } });
     const counts = S.meta.counts;
     const banner = state.scope === "local"
       ? "Showing <b>" + counts.localRated + " local MA contracts</b> with a 2027 overall rating. <b>" + (counts.overallRated - counts.localRated) + "</b> other contracts also have one (regional PPO, PFFS, and cost). They are searchable and listed, and the scope switch puts them on this map."
-      : "Showing <b>all " + counts.overallRated + " contracts</b> with a 2027 overall rating, including regional PPOs, PFFS, and 1876 cost plans. Bonus dollars on the rule page stay on local MA so they can be compared with the local baseline.";
+      : "Showing <b>all " + counts.overallRated + " contracts</b> with a 2027 overall rating, including regional PPOs, PFFS, and Section 1876 cost plans. Bonus dollars on the rule page stay on local MA so they can be compared with the local baseline.";
 
     const sm = measureStats();
     const vari = sm.slice().sort((a, b) => b.sd - a.sd).slice(0, 5);
@@ -436,7 +515,7 @@
       "<h1>Where Star Ratings are strong, and where they lag</h1>" +
       '<p class="lede">Each state and county is colored by the 2027 ratings of the contracts its members are enrolled in. A color is not a local clinical score. It is the contract-level result, weighted by who lives there.</p>' +
       '<div class="banner"><div>' + banner + "</div>" +
-      '<div>Local MA in New York: <b>' + ny.wavg.toFixed(3) + "★</b> member-weighted, <b>" + moneyFull(ny.d27) + "</b> illustrative bonus today. <a href=\"#/atlas?state=NY\">Open New York</a> · <a href=\"#/rule?state=NY\">Bonus detail</a></div></div>" +
+      '<div>Local MA nationally: <b>' + (nws / nwt).toFixed(3) + "★</b> member-weighted, <b>" + moneyFull(S.meta.national.today) + "</b> illustrative bonus today. <a href='#/stars'>Proposed Star Ratings</a> · <a href='#/diamond'>Diamond Ratings</a></div></div>" +
       '<div class="card controls">' +
       '<label>Measure<select id="am">' + measureOptions() + "</select></label>" +
       '<div class="cl"><span>Averaging</span><div class="toggle"><button type="button" data-w="members" class="' + (state.weight === "members" ? "on" : "") + '">Member-weighted</button><button type="button" data-w="equal" class="' + (state.weight === "equal" ? "on" : "") + '">Each plan once</button></div></div>' +
@@ -505,12 +584,6 @@
     bindCsv(main);
   }
 
-  function nyLocal() {
-    let ws = 0, wt = 0;
-    local.forEach(c => { const n = c.st.NY || 0; if (n && c.ov27 != null) { ws += c.ov27 * n; wt += n; } });
-    return { wavg: wt ? ws / wt : null, d27: S.states.NY.d27, mem: S.states.NY.mem };
-  }
-
   function countyDrill(fips, M) {
     const rows = [];
     const allow = new Set(pool().map(c => c.id));
@@ -568,24 +641,37 @@
       if (state.dirStar === "45" && !(c.ov27 >= 4.5)) return false;
       if (state.dirStar === "below4" && !(c.ov27 < 4)) return false;
       if (state.dirState && !(c.st[state.dirState] > 0)) return false;
+      if (state.dirClass) {
+        const k = dClass(c.id);
+        if (state.dirClass === "out" ? !k.out : state.dirClass === "split" ? !(k.key === "mixed" && DCON[c.id] && DCON[c.id].mix.D && (DCON[c.id].mix.G || DCON[c.id].mix.C)) : k.key !== state.dirClass) return false;
+      }
       if (q && (c.id + " " + c.name + " " + c.parent + " " + c.legal).toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
     rows.sort((a, b) => (b.mem || 0) - (a.mem || 0));
-    const csv = [["Contract", "Name", "Parent", "Type", "Plan type", "Scope", "2026 overall", "2027 overall", "Part C", "Part D", "2029 projection", "2030 projection", "County members Oct 2026", "Contract enrollment Oct 2026", "Contract enrollment Nov 2026", "Suppressed cells", "High or low", "Overall FAC"]];
-    rows.forEach(c => csv.push([c.id, c.name, c.parent, c.orgType, c.plan, c.scope, c.ov26, c.ov27, c.partC, c.partD, c.fit && c.fit.y29 ? c.fit.y29.rating : "", c.fit && c.fit.y30 ? c.fit.y30.rating : "", c.mem, c.enr, c.enr11, c.sup, c.flag, c.fac]));
+    const sel = state.dirSel.filter(id => byId[id]);
+    const csv = [["Contract", "Name", "Parent", "Type", "Plan type", "Scope", "2026 overall", "2027 overall", "Part C", "Part D", "2029 projection", "2030 projection", "County members Oct 2026", "Contract enrollment Oct 2026", "Contract enrollment Nov 2026", "Suppressed cells", "High or low", "Overall FAC", "Diamond eligibility", "Diamond treatment", "Plan mix Dec 2026"]];
+    rows.forEach(c => csv.push([c.id, c.name, c.parent, c.orgType, c.plan, c.scope, c.ov26, c.ov27, c.partC, c.partD, c.fit && c.fit.y29 ? c.fit.y29.rating : "", c.fit && c.fit.y30 ? c.fit.y30.rating : "", c.mem, c.enr, c.enr11, c.sup, c.flag, c.fac, dClass(c.id).label, dClass(c.id).treat, mixText(c.id)]));
+    const shown = rows.slice(0, 600);
     main.innerHTML =
-      "<h1>Every contract with a 2027 overall rating</h1>" +
-      "<p class='lede'>" + contracts.length + " contracts. Nothing in this list is hidden by the atlas scope. Local MA is the default on the map and in the bonus totals; regional PPO, PFFS, and cost plans are included here either way.</p>" +
-      '<div class="filters"><input id="dq" type="search" placeholder="Filter by ID, name, or parent" value="' + esc(state.dirQ) + '" aria-label="Filter the directory">' +
-      '<select id="dscope"><option value="all">All rated contracts</option><option value="local">Local MA only</option><option value="other">Regional, PFFS, and cost</option></select>' +
-      '<select id="dstar"><option value="">Any 2027 rating</option><option value="45">4.5 or 5 stars</option><option value="4">4 stars or higher</option><option value="below4">Below 4 stars</option></select>' +
-      '<select id="dstate">' + stateOptions("", "Any state") + "</select>" +
+      "<div class='kicker'>Directory</div><h1>Every contract with a 2027 overall rating</h1>" +
+      "<p class='lede'>" + contracts.length + " contracts. Tick up to six and select <b>Compare selected</b> to put them side by side. Local MA is the default on the map and in the bonus totals; regional PPO, PFFS, and cost plans are listed here either way.</p>" +
+      '<div class="card toolbar"><div class="filters"><input id="dq" type="search" placeholder="Filter by ID, name, or parent" value="' + esc(state.dirQ) + '" aria-label="Filter the directory">' +
+      '<select id="dscope" aria-label="Contract scope"><option value="all">All rated contracts</option><option value="local">Local MA only</option><option value="other">Regional, PFFS, and cost</option></select>' +
+      '<select id="dstar" aria-label="2027 rating"><option value="">Any 2027 rating</option><option value="45">4.5 or 5 stars</option><option value="4">4 stars or higher</option><option value="below4">Below 4 stars</option></select>' +
+      '<select id="dstate" aria-label="State">' + stateOptions("", "Any state") + "</select>" +
+      '<select id="dclass" aria-label="Diamond eligibility"><option value="">Any Diamond eligibility</option><option value="general">General Enrollment only</option><option value="dsnp">D-SNP only</option><option value="mixed">Mixed</option><option value="split">Mixed with D-SNPs (would split)</option><option value="out">Out of Diamond</option></select>' +
       csvBtn(downloadName("contracts"), csv) + "</div>" +
-      "<p class='muted'>" + rows.length + " contracts · sorted by October county-reported members</p>" +
-      '<div class="card tw"><table><thead><tr><th>Contract</th><th>Plan</th><th>Scope</th><th class="r">2027</th><th class="r">2029 proj.</th><th class="r">2030 proj.</th><th class="r">County members</th><th class="r">Oct enrollment</th><th class="r">Nov enrollment</th></tr></thead><tbody>' +
-      rows.map(c => "<tr><td><a href='#/contract/" + c.id + "'>" + c.id + "</a>" + (c.flag ? " <span class='pill " + (c.flag === "high" ? "ok" : "warn") + "'>" + c.flag + "</span>" : "") + "</td><td>" + esc(c.name) + "<div class='muted'>" + esc(c.parent) + "</div></td><td>" + esc(scopeLabel(c.scope)) + "</td><td class='r'><b>" + stars(c.ov27) + "</b></td><td class='r'>" + (c.fit && c.fit.y29 ? stars(c.fit.y29.rating) : "—") + "</td><td class='r'>" + (c.fit && c.fit.y30 ? stars(c.fit.y30.rating) : "—") + "</td><td class='r'>" + num(c.mem) + "</td><td class='r'>" + num(c.enr) + "</td><td class='r'>" + num(c.enr11) + "</td></tr>").join("") +
-      "</tbody></table></div>";
+      '<div class="selbar" aria-live="polite"><span><b>' + sel.length + "</b> selected" + (sel.length ? ": " + sel.map(id => '<button type="button" class="chipx" data-rm="' + id + '" aria-label="Remove ' + id + '">' + id + " ×</button>").join("") : " (up to 6)") + "</span>" +
+      '<span><button type="button" class="btn" id="dcmp"' + (sel.length < 2 ? " disabled" : "") + ">Compare selected</button> " + (sel.length ? '<button type="button" class="ghost" id="dclr">Clear</button>' : "") + "</span></div></div>" +
+      (state.dirCompare && sel.length >= 2 ? '<div id="cmp">' + comparePanel(sel) + "</div>" : "") +
+      "<p class='muted small'>" + rows.length + " contracts · sorted by October county-reported members" + (rows.length > shown.length ? " · first " + shown.length + " shown; filter to narrow, or download the CSV" : "") + "</p>" +
+      '<div class="card tw flush"><table class="dt"><thead><tr><th class="ck"><span class="sr">Select</span></th><th>Contract</th><th>Plan</th><th>Scope</th><th>Diamond eligibility</th><th class="r">2027</th><th class="r">2029 proj.</th><th class="r">2030 proj.</th><th class="r">County members</th><th class="r">Nov enrollment</th></tr></thead><tbody>' +
+      shown.map(c => {
+        const on = sel.indexOf(c.id) >= 0;
+        return "<tr" + (on ? " class='sel'" : "") + "><td class='ck'><input type='checkbox' data-pick='" + c.id + "'" + (on ? " checked" : "") + (!on && sel.length >= 6 ? " disabled" : "") + " aria-label='Select " + c.id + " to compare'></td><td><a href='#/contract/" + c.id + "'>" + c.id + "</a>" + (c.flag ? " <span class='pill " + (c.flag === "high" ? "ok" : "warn") + "'>" + c.flag + "</span>" : "") + "</td><td>" + esc(c.name) + "<div class='muted'>" + esc(c.parent) + "</div></td><td>" + esc(scopeLabel(c.scope)) + "</td><td>" + (c.scope === "local" ? classPill(c.id) : "<span class='muted'>" + (c.scope === "regional" ? "Ineligible (regional PPO)" : c.scope === "pffs" ? "Eligible type; not modeled" : "Not MA") + "</span>") + "</td><td class='r'><b>" + stars(c.ov27) + "</b></td><td class='r'>" + (c.fit && c.fit.y29 ? stars(c.fit.y29.rating) : "—") + "</td><td class='r'>" + (c.fit && c.fit.y30 ? stars(c.fit.y30.rating) : "—") + "</td><td class='r'>" + num(c.mem) + "</td><td class='r'>" + num(c.enr11) + "</td></tr>";
+      }).join("") +
+      "</tbody></table></div>" + srcLine("CMS 2027 Star Ratings data tables (Oct 8, 2026); CMS monthly enrollment by contract, plan, state and county (Oct and Dec 2026); CMS SNP Comprehensive Report (Dec 2026); CMS CY2027 Landscape. Eligibility per proposed 42 CFR § 516.100(b), <a href='" + RULE_URL + "'>" + RULE_CITE + "</a>.");
     document.getElementById("dq").addEventListener("input", e => {
       state.dirQ = e.target.value;
       state._focus = "dq";
@@ -598,12 +684,35 @@
       el.setSelectionRange(n, n);
       state._focus = "";
     }
-    document.getElementById("dscope").value = state.dirScope;
-    document.getElementById("dscope").addEventListener("change", e => { state.dirScope = e.target.value; render(false); });
-    document.getElementById("dstar").value = state.dirStar;
-    document.getElementById("dstar").addEventListener("change", e => { state.dirStar = e.target.value; render(false); });
-    document.getElementById("dstate").value = state.dirState;
-    document.getElementById("dstate").addEventListener("change", e => { state.dirState = e.target.value; render(false); });
+    [["dscope", "dirScope"], ["dstar", "dirStar"], ["dstate", "dirState"], ["dclass", "dirClass"]].forEach(([id, k]) => {
+      const el = document.getElementById(id);
+      el.value = state[k];
+      el.addEventListener("change", e => { state[k] = e.target.value; render(false); });
+    });
+    main.querySelectorAll("[data-pick]").forEach(b => b.addEventListener("change", () => {
+      const id = b.dataset.pick;
+      if (b.checked) { if (state.dirSel.indexOf(id) < 0 && state.dirSel.length < 6) state.dirSel.push(id); }
+      else state.dirSel = state.dirSel.filter(x => x !== id);
+      if (state.dirSel.length < 2) state.dirCompare = false;
+      render(false);
+    }));
+    main.querySelectorAll("[data-rm]").forEach(b => b.addEventListener("click", () => {
+      state.dirSel = state.dirSel.filter(x => x !== b.dataset.rm);
+      if (state.dirSel.length < 2) state.dirCompare = false;
+      render(false);
+    }));
+    const cmp = document.getElementById("dcmp");
+    if (cmp) cmp.addEventListener("click", () => {
+      state.dirCompare = true;
+      render(false);
+      const box = document.getElementById("cmp");
+      if (box) box.scrollIntoView({ block: "start" });
+    });
+    const clr = document.getElementById("dclr");
+    if (clr) clr.addEventListener("click", () => { state.dirSel = []; state.dirCompare = false; render(false); });
+    main.querySelectorAll("[data-ck]").forEach(b => b.addEventListener("click", () => { state.compareKind = b.dataset.ck; render(false); }));
+    const cx = document.getElementById("cmpx");
+    if (cx) cx.addEventListener("click", () => { state.dirCompare = false; render(false); });
     bindCsv(main);
   }
   function scopeLabel(s) {
@@ -613,7 +722,7 @@
   function renderContract() {
     const c = byId[state.contract];
     if (!c) {
-      main.innerHTML = "<h1>Contract profile</h1><p class='lede'>Search by contract ID, plan name, or parent organization. The box at the top of the page searches all " + contracts.length + " rated contracts, including the four local contracts that an earlier public tally left out: <a href='#/contract/H3305'>H3305</a>, <a href='#/contract/H9615'>H9615</a>, <a href='#/contract/H3362'>H3362</a>, and <a href='#/contract/H3344'>H3344</a>.</p>";
+      main.innerHTML = "<h1>Contract profile</h1><p class='lede'>Search by contract ID, plan name, or parent organization. The box at the top of the page searches all " + contracts.length + " rated contracts. Select <a href='#/directory'>Directory</a> to browse them all.</p>";
       return;
     }
     const fit = c.fit || {};
@@ -629,7 +738,7 @@
         + (gap != null && gap >= 0 ? " The October contract report is " + num(gap) + " member" + (gap === 1 ? "" : "s") + " above the published county sum. That difference is the number of people in the starred cells." : "")
       : "";
     const qbpNote = c.scope === "cost"
-      ? "<p class='note'>This is an 1876 cost plan. It has a Star Rating and is listed here. It is not paid the Medicare Advantage quality bonus, so this page does not turn the rating into dollars.</p>"
+      ? "<p class='note'>This is an Section 1876 cost plan. It has a Star Rating and is listed here. It is not paid the Medicare Advantage quality bonus, so this page does not turn the rating into dollars.</p>"
       : c.scope !== "local"
         ? "<p class='note'>Illustrative dollars below use the same flat $1,350 benchmark as local MA. They are not included in the state bonus totals, which stay on local MA.</p>"
         : "";
@@ -641,7 +750,7 @@
       '<div class="hero"><div class="card"><div class="stats"><div><div class="muted">2027 overall, published</div><div class="big">' + stars(c.ov27) + "</div></div><div><div class='muted'>2026 overall</div><div class='big' style='font-size:28px'>" + stars(c.ov26) + "</div></div><div><div class='muted'>Part C / Part D</div><div class='big' style='font-size:28px'>" + stars(c.partC) + " / " + stars(c.partD) + "</div></div></div>" +
       "<div class='facts'><span><b>" + num(c.mem) + "</b> members in published county cells</span><span><b>" + num(c.enr) + "</b> contract enrollment, Oct 2026</span><span><b>" + num(c.enr11) + "</b> contract enrollment, Nov 2026</span><span>sold in <b>" + (c.fips || []).length + "</b> non-employer counties</span><span>members in <b>" + sts.length + "</b> " + (sts.length === 1 ? "state" : "states") + "</span><span><b>" + peers.size + "</b> other contracts share a county</span></div>" +
       "<p class='muted'>County members are the sum of published cells and match the map. Contract enrollment is CMS’s contract report, which includes suppressed cells." + supNote + (c.national ? " CMS lists an entire-country service area, so county competitors are not inferred from that note." : "") + "</p>" +
-      qbpNote + contractMoney(c) + "</div><div class='card'><h3>How the rating is estimated</h3>" + modelTable(c) + "</div></div>" +
+      qbpNote + diamondNote(c) + contractMoney(c) + "</div><div class='card'><h3>How the rating is estimated</h3>" + modelTable(c) + "</div></div>" +
       leverCard(c) +
       "<h2>Domain profile</h2><p class='lede'>The five groups are the average of this contract’s 2027 measure stars in that group. Grey is 2026. The mark on the track is this contract; these are not the official CMS domain stars, which are in the next table.</p>" +
       '<div class="card">' + domainTracks(c) + cmsDomains(c) + "</div>" +
@@ -672,6 +781,11 @@
     return "2027 weights are the weights CMS used for the published overall rating. The reward factor is estimated, not published contract by contract.";
   }
 
+  function diamondNote(c) {
+    if (c.scope !== "local") return "";
+    const k = dClass(c.id);
+    return "<div class='note dnote'><b>Diamond Ratings (proposed ADVaNCE MA):</b> " + classPill(c.id) + " " + esc(k.treat) + "<div class='muted small'>Plan mix, December 2026 published cells: " + esc(mixText(c.id)) + ". <a href='#/diamond'>How eligibility works</a></div></div>";
+  }
   function contractMoney(c) {
     if (!c.qbp) return "";
     const mem = c.mem || 0;
@@ -684,25 +798,37 @@
     const sts = Object.entries(c.st).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
     const elig = sts.filter(([ab]) => S.states[ab] && S.states[ab].eligible);
     const chosen = state.advState[c.id] && elig.some(([ab]) => ab === state.advState[c.id]) ? state.advState[c.id] : (elig[0] || [""])[0];
-    const u = chosen ? unitBy[c.parent + "|" + chosen] : null;
-    const su = unitSim(u);
+    const pieces = chosen ? (dByPS[c.parent.trim() + "|" + chosen] || []).map(u => ({ u, n: (u.ids.find(x => x[0] === c.id) || [0, 0])[1] })).filter(p => p.n > 0) : [];
+    const optd = chosen && state.optOut.indexOf(chosen) >= 0;
+    const main1 = pieces.slice().sort((a, b) => b.n - a.n)[0];
+    const su = main1 && !(optd && main1.u.cohort === "D") ? unitSim(main1.u) : null;
+    const out = dClass(c.id).out;
     const head = chosen
       ? (elig.length > 1 ? '<select id="advst" aria-label="State used for the ADVaNCE illustration">' + elig.map(([ab]) => '<option value="' + ab + '"' + (ab === chosen ? " selected" : "") + ">" + esc(stateName(ab)) + "</option>").join("") + "</select>" : esc(stateName(chosen))) + " picked"
       : "No ADVaNCE-eligible state";
     const low = su && su[10] == null;
-    const stMem = chosen ? (c.st[chosen] || 0) : 0;
-    const advDollars = su ? stMem * BM * su[1] + Math.max(0, mem - stMem) * BM * (qPoints(r30) || 0) : null;
+    let inModel = 0, advDollars = null;
+    if (chosen) {
+      advDollars = 0;
+      pieces.forEach(p => {
+        inModel += p.n;
+        const s = optd && p.u.cohort === "D" ? null : unitSim(p.u);
+        advDollars += p.n * BM * (s ? s[1] : (qPoints(r30) || 0));
+      });
+      advDollars += Math.max(0, mem - inModel) * BM * (qPoints(r30) || 0);
+    }
     const csv = [["Column", "Rating", "Bonus points", "Rebate", "Illustrative dollars at this contract's county members"]];
     let html = "<h3>Illustrative bonus for this contract</h3><div class='tw'><table><thead><tr><th></th><th class='r'>2026</th><th class='r'>2027</th><th class='r'>2030 projection</th><th class='r'>" + head + "</th></tr></thead><tbody>";
     const line = (label, vals) => "<tr><td>" + label + "</td>" + vals.map(v => "<td class='r'>" + v + "</td>").join("") + "</tr>";
-    html += line("Rating", [stars(c.ov26), stars(c.ov27), stars(r30), su ? (low ? "Fixed score" : su[10].toFixed(1) + " diamonds") : "—"]);
-    html += line("Bonus points", [qPoints(c.ov26) ?? "—", qPoints(c.ov27) ?? "—", qPoints(r30) ?? "—", su ? su[1].toFixed(1) + (su[2] !== su[3] ? " (" + su[2].toFixed(1) + "–" + su[3].toFixed(1) + ")" : "") : "—"]);
+    const lastRating = !chosen ? "—" : out ? "Out of Diamond" : su ? (low ? "Fixed score" : su[10].toFixed(1) + " diamonds" + (pieces.length > 1 ? " (" + COH[main1.u.cohort] + ")" : "")) : optd ? "D-SNPs opted out" : "—";
+    html += line("Rating", [stars(c.ov26), stars(c.ov27), stars(r30), lastRating]);
+    html += line("Bonus points", [qPoints(c.ov26) ?? "—", qPoints(c.ov27) ?? "—", qPoints(r30) ?? "—", su ? su[1].toFixed(1) + (su[2] !== su[3] ? " (" + su[2].toFixed(1) + "–" + su[3].toFixed(1) + ")" : "") : chosen ? (qPoints(r30) ?? "—") + " (Star Ratings)" : "—"]);
     html += line("Rebate share", [c.ov26 == null ? "—" : rebateOf(c.ov26) + "%", c.ov27 == null ? "—" : rebateOf(c.ov27) + "%", r30 == null ? "—" : rebateOf(r30) + "%", su ? Math.round(su[4]) + "%" : "—"]);
     html += line("Dollars / year", rows.map(r => r[2] == null ? "—" : money(dollars(mem, r[2]))).concat([advDollars == null ? "—" : money(advDollars)]));
     html += "</tbody></table></div>";
-    html += "<p class='muted'>Dollars = " + num(mem) + " county-reported members × $" + BENCH.toLocaleString() + " × 12 × bonus points ÷ 100. A 10% higher benchmark would raise every dollar on this row by 10%. Star Ratings pay 5 points at 4 stars or higher and 0 below; double-bonus counties are not modeled. ADVaNCE pays the parent organization in the selected state. The range is the 5th to 95th percentile of draws in which that state is picked. The parent’s state total, which can include sister contracts, is on the <a href='#/rule?state=" + (chosen || "NY") + "'>rule page</a>.</p>";
+    html += "<p class='muted small'>Dollars = " + num(mem) + " county-reported members × $" + BENCH.toLocaleString() + " × 12 × bonus points ÷ 100. Star Ratings pay 5 points at 4 stars or higher and 0 below; double-bonus counties are not modeled. ADVaNCE pays the parent organization by state and cohort; this contract’s members in the model (" + num(inModel) + " in the selected state) get the parent’s simulated points, and everyone else keeps the 2030 Star Ratings points. The range is the 5th to 95th percentile of draws in which that state is picked. The parent’s state totals are on the <a href='#/diamond" + (chosen ? "?state=" + chosen : "") + "'>Diamond Ratings</a> tab.</p>";
     rows.forEach(r => csv.push([r[0], r[1], r[2], rebateOf(r[1]), r[2] == null ? "" : Math.round(dollars(mem, r[2]))]));
-    if (su) csv.push(["ADVaNCE if " + (chosen || "") + " is picked", su[10], su[1], su[4], advDollars == null ? "" : Math.round(advDollars)]);
+    if (chosen) csv.push(["ADVaNCE if " + chosen + " is picked", su ? su[10] : "", su ? su[1] : "", su ? su[4] : "", advDollars == null ? "" : Math.round(advDollars)]);
     return html + csvBtn(downloadName(c.id + "-bonus"), csv);
   }
 
@@ -912,59 +1038,27 @@
       "</div>";
   }
 
-  function renderCompare() {
+  function comparePanel(ids) {
     const kind = state.compareKind;
-    main.innerHTML = "<h1>Compare</h1><p class='lede'>Put 2 to 5 contracts, or 2 to 5 parent organizations, side by side. Add them from the search box, or paste IDs into the link.</p>" +
-      '<div class="toggle"><button type="button" data-ck="contracts" class="' + (kind === "contracts" ? "on" : "") + '">Contracts</button><button type="button" data-ck="parents" class="' + (kind === "parents" ? "on" : "") + '">Parent organizations</button></div>' +
-      '<div class="filters" style="margin-top:10px"><input id="cadd" type="search" placeholder="' + (kind === "contracts" ? "Add a contract ID or name" : "Add a parent organization") + '" aria-label="Add to the comparison"><button type="button" class="btn" id="caddgo">Add</button></div>' +
-      '<div class="compare-pick" id="cpicks"></div><div id="ctable"></div>';
-    document.querySelectorAll("[data-ck]").forEach(b => b.addEventListener("click", () => { state.compareKind = b.dataset.ck; render(false); }));
-    const go = () => addCompare(document.getElementById("cadd").value);
-    document.getElementById("caddgo").addEventListener("click", go);
-    document.getElementById("cadd").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); go(); } });
-    paintCompare();
-  }
-  function addCompare(raw) {
-    const q = raw.trim().toLowerCase();
-    if (!q) return;
-    if (state.compareKind === "contracts") {
-      const hit = contracts.find(c => c.id.toLowerCase() === q) || contracts.find(c => (c.id + " " + c.name + " " + c.parent).toLowerCase().indexOf(q) >= 0);
-      if (!hit) return;
-      if (state.compareIds.indexOf(hit.id) < 0 && state.compareIds.length < 5) state.compareIds.push(hit.id);
-    } else {
-      const parents = [...new Set(contracts.map(c => c.parent))];
-      const hit = parents.find(p => p.toLowerCase() === q) || parents.find(p => p.toLowerCase().indexOf(q) >= 0);
-      if (!hit) return;
-      if (state.compareParents.indexOf(hit) < 0 && state.compareParents.length < 5) state.compareParents.push(hit);
-    }
-    render(false);
-  }
-  function paintCompare() {
-    const box = document.getElementById("cpicks");
-    const table = document.getElementById("ctable");
-    if (!box) return;
-    if (state.compareKind === "contracts") {
-      box.innerHTML = state.compareIds.map(id => '<button type="button" class="chipx" data-rm="' + id + '">' + id + " ×</button>").join("") || "<span class='muted'>No contracts selected.</span>";
-      box.querySelectorAll("[data-rm]").forEach(b => b.addEventListener("click", () => { state.compareIds = state.compareIds.filter(id => id !== b.dataset.rm); render(false); }));
-      const cols = state.compareIds.map(id => byId[id]).filter(Boolean);
-      if (cols.length < 2) { table.innerHTML = "<p class='note'>Select at least two contracts.</p>"; return; }
-      const metrics = compareContractRows(cols);
-      table.innerHTML = compareTable(cols.map(c => c.id), metrics);
-    } else {
-      box.innerHTML = state.compareParents.map(p => '<button type="button" class="chipx" data-rmp="' + esc(p) + '">' + esc(p) + " ×</button>").join("") || "<span class='muted'>No parent organizations selected.</span>";
-      box.querySelectorAll("[data-rmp]").forEach(b => b.addEventListener("click", () => { state.compareParents = state.compareParents.filter(p => p !== b.dataset.rmp); render(false); }));
-      if (state.compareParents.length < 2) { table.innerHTML = "<p class='note'>Select at least two parent organizations.</p>"; return; }
-      const cols = state.compareParents.map(parentRollup);
-      const metrics = compareParentRows(cols);
-      table.innerHTML = compareTable(cols.map(c => c.name), metrics);
-    }
-    bindCsv(table);
+    const cols = ids.map(id => byId[id]).filter(Boolean);
+    const parents = [...new Set(cols.map(c => c.parent))];
+    let body;
+    if (kind === "parents") {
+      if (parents.length < 2) body = "<p class='note'>The selected contracts belong to one parent organization. Select contracts from at least two parents to compare parents.</p>";
+      else {
+        const pc = parents.map(parentRollup);
+        body = compareTable(pc.map(c => c.name), compareParentRows(pc));
+      }
+    } else body = compareTable(cols.map(c => c.id), compareContractRows(cols));
+    return '<div class="card cmp"><div class="mh"><div><div class="kicker">Side by side</div><h2 class="h2tight">Comparing ' + (kind === "parents" ? parents.length + " parent organizations" : cols.length + " contracts") + "</h2></div>" +
+      '<div class="toggle"><button type="button" data-ck="contracts" class="' + (kind !== "parents" ? "on" : "") + '">Contracts</button><button type="button" data-ck="parents" class="' + (kind === "parents" ? "on" : "") + '">Their parent organizations</button></div></div>' +
+      body + '<div class="cmp-foot"><button type="button" class="ghost" id="cmpx">Close comparison</button></div></div>';
   }
   function compareTable(headers, metrics) {
     const csv = [["Measure"].concat(headers)];
     metrics.forEach(r => csv.push([r.label].concat(r.values)));
-    return '<div class="card" style="margin-top:12px"><div class="mh"><h3 style="margin:0">Side by side</h3>' + csvBtn(downloadName("compare"), csv) + '</div><div class="tw"><table><thead><tr><th>Measure</th>' + headers.map(h => "<th>" + esc(h) + "</th>").join("") + "</tr></thead><tbody>" +
-      metrics.map(r => "<tr><td>" + esc(r.label) + "</td>" + r.display.map(d => "<td>" + d + "</td>").join("") + "</tr>").join("") + "</tbody></table></div></div>";
+    return '<div class="mh" style="margin-top:6px"><span class="muted small">Values are 2027 published results unless labeled as a projection.</span>' + csvBtn(downloadName("compare"), csv) + '</div><div class="tw"><table class="cmpt"><thead><tr><th>Measure</th>' + headers.map(h => "<th>" + esc(h) + "</th>").join("") + "</tr></thead><tbody>" +
+      metrics.map(r => "<tr" + (r.section ? " class='sec'" : "") + "><td>" + esc(r.label) + "</td>" + r.display.map(d => "<td>" + d + "</td>").join("") + "</tr>").join("") + "</tbody></table></div>";
   }
   function row(label, cols, fmt) {
     return { label, values: cols.map(fmt), display: cols.map(v => esc(fmt(v))) };
@@ -974,21 +1068,26 @@
     const show = (m, v) => v == null ? "—" : m.fmt === "rate" ? v.toFixed(2) : Math.round(v) + (m.fmt === "pct" ? "%" : "");
     const keys = ["BCS", "COL", "GSD", "CBP", "PCR", "CTM_C", "ADH_DIAB", "ADH_STAT"];
     return [
+      row("Name", cols, c => c.name),
       row("Parent", cols, c => c.parent),
       row("Scope", cols, c => scopeLabel(c.scope)),
       row("2027 overall", cols, c => stars(c.ov27)),
       row("2026 overall", cols, c => stars(c.ov26)),
       row("2029 projection", cols, c => c.fit && c.fit.y29 ? stars(c.fit.y29.rating) : "—"),
-      row("2030 projection", cols, c => c.fit && c.fit.y30 ? stars(c.fit.y30.rating) : "—"),
+      row("2030 projection (proposed rule)", cols, c => c.fit && c.fit.y30 ? stars(c.fit.y30.rating) : "—"),
+      row("Diamond eligibility", cols, c => c.scope === "local" ? dClass(c.id).label : "Not modeled"),
+      row("Plan mix, Dec 2026", cols, c => mixText(c.id)),
       row("County members", cols, c => num(c.mem)),
       row("Oct enrollment", cols, c => num(c.enr)),
       row("Nov enrollment", cols, c => num(c.enr11)),
       row("Illustrative 2027 bonus", cols, c => c.qbp ? money(dollars(c.mem || 0, qPoints(c.ov27) || 0)) : "Not an MA bonus"),
-      row("HEDIS domain", cols, c => { const v = domainStars(c, "HEDIS", 27); return v == null ? "—" : v.toFixed(2); }),
-      row("CAHPS domain", cols, c => { const v = domainStars(c, "CAHPS", 27); return v == null ? "—" : v.toFixed(2); }),
-      row("Pharmacy domain", cols, c => { const v = domainStars(c, "PHARM", 27); return v == null ? "—" : v.toFixed(2); })
+      row("Illustrative 2030 bonus (projection)", cols, c => c.qbp && c.fit && c.fit.y30 ? money(dollars(c.mem || 0, qPoints(c.fit.y30.rating) || 0)) : "—"),
+      row("HEDIS group", cols, c => { const v = domainStars(c, "HEDIS", 27); return v == null ? "—" : v.toFixed(2); }),
+      row("CAHPS group", cols, c => { const v = domainStars(c, "CAHPS", 27); return v == null ? "—" : v.toFixed(2); }),
+      row("Pharmacy group", cols, c => { const v = domainStars(c, "PHARM", 27); return v == null ? "—" : v.toFixed(2); })
     ].concat(keys.map(k => row(byKey[k].name, cols, c => show(byKey[k], mget(c, k)))));
   }
+
   function parentRollup(name) {
     const kids = contracts.filter(c => c.parent === name);
     const localKids = kids.filter(c => c.scope === "local");
@@ -1015,11 +1114,16 @@
     ];
   }
 
-  const RULE_METRICS = {
-    p30: { label: "Bonus change if the state is not picked", get: s => chg(s.d30, s.d27) },
+  const STARS_METRICS = {
+    p30: { label: "Bonus change under the proposed 2030 Star Ratings", get: s => chg(s.d30, s.d27) },
+    m4b: { label: "Members in 4-star plans, 2030 projection", get: s => s.m4b },
+    m4: { label: "Members in 4-star plans, 2027 published", get: s => s.m4 }
+  };
+  const DIA_METRICS = {
     adv: { label: "Bonus change if the state is picked (simulation average)", get: s => { const a = advOf(s.st); return !s.eligible || !a ? null : chg(a.mean, s.d27); } },
+    p30: { label: "Bonus change if the state is not picked (2030 Star Ratings)", get: s => chg(s.d30, s.d27) },
     prob: { label: "Chance the state is picked", get: s => s.eligible ? s.pick[0] / s.pick[1] : null },
-    m4: { label: "Members in 4-star plans under the 2030 projection", get: s => s.m4b }
+    dsh: { label: "Share of members in the D-SNP cohort", get: s => stateCohort(s.st).dShare }
   };
   function ruleClass(metric, v) {
     if (v == null || !isFinite(v)) return "kn";
@@ -1030,9 +1134,9 @@
       if (x < 27) return "k3";
       return "k5";
     }
-    if (metric === "m4") {
+    if (metric === "m4" || metric === "m4b" || metric === "dsh") {
       const cuts = [0.1, 0.2, 0.3, 0.4, 0.5];
-      let k = 0; while (k < cuts.length && v >= cuts[k]) k++; return "k" + k;
+      let k = 0; while (k < cuts.length && v >= cuts[k]) k++; return "s" + k;
     }
     const cuts = [-0.8, -0.6, -0.4, -0.2, 0];
     let k = 0; while (k < cuts.length && v >= cuts[k]) k++; return "k" + k;
@@ -1040,123 +1144,163 @@
   function ruleLegend(metric) {
     const items = metric === "prob"
       ? [["k0", "16.7%"], ["k1", "18.2%"], ["k3", "25%"], ["k5", "28.6%"]]
-      : metric === "m4"
-        ? [["k0", "Under 10%"], ["k1", "10–20%"], ["k2", "20–30%"], ["k3", "30–40%"], ["k4", "40–50%"], ["k5", "50%+"]]
+      : metric === "m4" || metric === "m4b" || metric === "dsh"
+        ? [["s0", "Under 10%"], ["s1", "10–20%"], ["s2", "20–30%"], ["s3", "30–40%"], ["s4", "40–50%"], ["s5", "50%+"]]
         : [["k0", "−80% or more"], ["k1", "−80 to −60%"], ["k2", "−60 to −40%"], ["k3", "−40 to −20%"], ["k4", "−20 to 0%"], ["k5", "Gain"]];
-    return '<div class="legend">' + items.map(([k, lab]) => '<span><i class="' + k + '" style="background:var(--' + k + ')"></i>' + lab + "</span>").join("") + '<span><i style="background:var(--hn)"></i>Not eligible</span></div>';
+    return '<div class="legend">' + items.map(([k, lab]) => '<span><i style="background:var(--' + k + ')"></i>' + lab + "</span>").join("") + '<span><i style="background:var(--hn)"></i>' + (metric === "p30" || metric === "m4" || metric === "m4b" ? "No data" : "Not eligible") + "</span></div>";
   }
-
-  function renderRule() {
-    const nat = natNow();
-    const today = S.meta.national.today, p30 = S.meta.national.p30, mean = nat.mean;
-    const M = RULE_METRICS[state.ruleMetric];
-    const q = nationalQuality();
-    let svg = '<svg class="map" viewBox="0 0 975 610" role="img" aria-label="' + esc(M.label) + '"><g>';
+  function stateMap(metricKey, M, label) {
+    let svg = '<svg class="map" viewBox="0 0 975 610" role="img" aria-label="' + esc(label) + '"><g>';
     Object.entries(GEO.states).forEach(([p, pair]) => {
       const ab = PRE[p];
       const s = ab && S.states[ab];
-      svg += '<path d="' + pair[1] + '" data-a="' + (ab || "") + '" class="a ' + ruleClass(state.ruleMetric, s ? M.get(s) : null) + '"/>';
+      svg += '<path d="' + pair[1] + '" data-a="' + (ab || "") + '" class="a ' + ruleClass(metricKey, s ? M.get(s) : null) + '"/>';
     });
     const pre = S.states[state.ruleState] && S.states[state.ruleState].pre;
-    svg += "</g>" + (pre && GEO.states[pre] ? '<path class="outline" d="' + GEO.states[pre][1] + '"/>' : "") + '<path class="nation" d="' + GEO.nation + '"/></svg>';
-    const width = v => Math.max(0, Math.min(100, 100 * v / today)).toFixed(1) + "%";
-    const bars =
-      barRow("Today, 2027 Star Ratings", today, null, "var(--navy)", "100%") +
-      barRow("2030 projection, no state picked", p30, chg(p30, today), "var(--b1)", width(p30)) +
-      barRow("2030 with 12 random states in ADVaNCE (" + (state.simRun ? state.simRun.N : S.meta.draws).toLocaleString() + " draws)", mean, chg(mean, today), "var(--b5)", width(mean), nat.p5, nat.p95, today);
-    const groups = S.meta.groups.map(([g, sts, k]) => {
-      const n = sts.filter(s => state.pick.indexOf(s) >= 0).length;
-      return '<div style="margin:6px 0"><b>Group ' + g + "</b> <span class='muted'>pick " + k + (n ? " · " + n + " picked" : "") + "</span><div>" +
-        sts.slice().sort().map(s => {
-          const on = state.pick.indexOf(s) >= 0;
-          const full = !on && n >= k;
-          return '<button type="button" class="chip' + (on ? " on" : "") + '" data-p="' + s + '"' + (full ? " disabled" : "") + ">" + s + "</button>";
-        }).join(" ") + "</div></div>";
-    }).join("");
-    const scenario = state.pick.length === 12 ? SIMULATE(S.simdata, 1, 1, null, state.pick.slice()) : null;
-    const list = Object.values(S.states).map(s => {
-      const a = advOf(s.st);
-      const picked = scenario && state.pick.indexOf(s.st) >= 0;
-      const sc = scenario ? (picked && scenario.states[s.st] ? scenario.states[s.st][1] : s.d30) : null;
-      return Object.assign({}, s, { adv: a, sc, picked });
+    return svg + "</g>" + (pre && GEO.states[pre] ? '<path class="outline" d="' + GEO.states[pre][1] + '"/>' : "") + '<path class="nation" d="' + GEO.nation + '"/></svg>';
+  }
+  const cohortCache = {};
+  function stateCohort(ab) {
+    if (cohortCache[ab]) return cohortCache[ab];
+    let g = 0, d = 0, x = 0;
+    DU.forEach(u => { if (u.st === ab) { if (u.cohort === "D") d += u.mem; else g += u.mem; } });
+    Object.entries(DREST).forEach(([k, r]) => { if (k.slice(k.lastIndexOf("|") + 1) === ab) x += Math.max(0, r.mem); });
+    const t = g + d + x;
+    return (cohortCache[ab] = { g, d, x, dShare: t ? d / t : null });
+  }
+  function bindStateMap(map, tipFn) {
+    bindMap(map, tipFn);
+    map.addEventListener("click", e => { const p = e.target.closest("[data-a]"); if (p && S.states[p.dataset.a]) { state.ruleState = p.dataset.a; render(false); } });
+  }
+  function sortHead(k, label, r) {
+    return '<th class="sortable' + (r ? " r" : "") + '" data-sk="' + k + '" tabindex="0" aria-sort="' + (state.ruleSort.k === k ? (state.ruleSort.d > 0 ? "ascending" : "descending") : "none") + '">' + label + (state.ruleSort.k === k ? (state.ruleSort.d > 0 ? " ↑" : " ↓") : "") + "</th>";
+  }
+  function bindSort() {
+    main.querySelectorAll("[data-sk]").forEach(t => {
+      const go = () => {
+        const k = t.dataset.sk;
+        state.ruleSort = { k, d: state.ruleSort.k === k ? -state.ruleSort.d : (k === "state" ? 1 : -1) };
+        render(false);
+      };
+      t.addEventListener("click", go);
+      t.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
     });
-    const keyFn = {
-      state: r => r.name, mem: r => r.mem, d27: r => r.d27, c30: r => chg(r.d30, r.d27) == null ? 9 : chg(r.d30, r.d27),
-      adv: r => r.adv ? chg(r.adv.mean, r.d27) : 9, p: r => r.eligible ? r.pick[0] / r.pick[1] : -1
-    }[state.ruleSort.k] || (r => r.mem);
+  }
+
+  const LIMITS_STARS = [
+    ["Contract level only", "CMS publishes measure scores and stars for whole contracts, never by plan (PBP), product, or state. Every projection here is a contract-level number."],
+    ["Frozen performance", "2027 measure results and cut points are held constant. Real results and cut points will move before 2030."],
+    ["14 of 15 measures", "MTM comprehensive medication review completion, the 15th proposed measure, is not in the public 2027 files and is left out."],
+    ["Model, not CMS", "The 2030 projection drops the reward factor and keeps hold-harmless only at 4.5 stars, as proposed. The categorical adjustment index is not re-estimated."],
+    ["Simplified dollars", "One flat $" + BENCH.toLocaleString() + " benchmark; no county benchmarks or double-bonus counties."],
+    ["Proposed, not final", "<a href='" + RULE_URL + "'>" + RULE_CITE + "</a> is a proposed rule published November 25, 2026. Employer (EGWP) and D-SNP contracts stay in this view: they are still rated and still earn the quality bonus."]
+  ];
+  const LIMITS_DIAMOND = [
+    ["Contract-level scores only", "CMS publishes measure scores and stars only for whole contracts. Nobody outside CMS and the plan can see results by plan (PBP), by product, or by state."],
+    ["Multi-state contracts", "A contract that spans several states has one published score. The model applies it in every state, but Diamond Ratings rank organizations within each state, so true in-state performance could rank differently."],
+    ["Employer members", "Employer group (EGWP) members are taken out of the enrollment weights, but their results are still inside the contract’s published scores and cannot be separated."],
+    ["D-SNP pieces", "When a contract mixes D-SNPs with other plans, the rule moves the D-SNPs to a new contract (§ 516.150(b)(2)). The model assumes that piece scores exactly like the parent contract. Real D-SNP results usually differ."],
+    ["Which states", "The 12 states stay random until CMS runs its single draw and publishes the list with the final rule. Figures here average 10,000 simulated draws."],
+    ["Medicaid opt-outs", "A state Medicaid agency may opt all of its D-SNPs out (§ 516.100(c)); CMS would announce opt-outs in October 2027. The default assumes none. Use the toggles below to test."],
+    ["Frozen performance", "2027 Star Ratings measure results are held constant. The first Diamond measurement year is 2029, and real performance will change."],
+    ["Relative scoring", "Diamond scores and in-state ranks depend on every other organization’s future results, not only your own."],
+    ["Missing 15th measure", "MTM comprehensive medication review completion is not in the public 2027 files, so the model scores 14 of 15 measures. The rescaling weights blood sugar control (C14) at 1, versus 3 in the proposed Star Ratings."],
+    ["Simplified dollars", "One flat $" + BENCH.toLocaleString() + " benchmark, no county benchmarks or double-bonus counties. Rebate shares are shown but not turned into dollars."],
+    ["Suppressed cells", "CMS blanks enrollment cells of 10 or fewer members, so small plans and counties are undercounted."],
+    ["Enrollment timing", "Cohort shares come from December 2026 plan-level enrollment, applied to October 2026 county members. 2029 plan offerings are unknown. A contract with employer plans but no individual plans in the CY2027 landscape is treated as employer-only."],
+    ["Local MA only", "Regional PPOs are ineligible by rule. The four rated PFFS contracts and Section 1876 cost plans stay out of the dollar totals, as elsewhere on this site."],
+    ["Proposed, not final", "<a href='" + RULE_URL + "'>" + RULE_CITE + "</a> is a proposed rule published November 25, 2026. Eligibility, cohorts, scoring, and payment can all change in the final rule."]
+  ];
+
+  function measureSetTable() {
+    const keep = measures.filter(m => m.w30 != null).sort((a, b) => b.w30 - a.w30 || a.code.localeCompare(b.code));
+    const leaving = measures.filter(m => m.w30 == null);
+    const csv = [["Code", "Measure", "Group", "2027 weight", "2030 proposed weight"]];
+    keep.forEach(m => csv.push([m.code, m.name, S.domains[m.domain], m.w27, m.w30]));
+    csv.push(["—", "MTM Program Completion Rate for CMR", "Pharmacy", "", "Not in public 2027 files"]);
+    const totW = keep.reduce((t, m) => t + m.w30, 0);
+    return '<div class="mh"><div><div class="kicker">Measure set</div><h3>15 measures remain; ' + leaving.length + " of today’s " + measures.length + " leave</h3></div>" + csvBtn(downloadName("2030-measures"), csv) + "</div>" +
+      "<div class='tw'><table><thead><tr><th>Measure</th><th>Group</th><th class='r'>2027 weight</th><th class='r'>2030 weight</th><th>Share of 2030 weight</th></tr></thead><tbody>" +
+      keep.map(m => "<tr><td><span class='muted'>" + m.code + "</span> " + esc(m.name) + "</td><td>" + esc(S.domains[m.domain]) + "</td><td class='r'>" + m.w27 + "</td><td class='r'><b>" + m.w30 + "</b></td><td><span class='hbar'><i style='width:" + (100 * m.w30 / 5).toFixed(0) + "%'></i></span> " + pct(m.w30 / totW) + "</td></tr>").join("") +
+      "<tr class='muted'><td>MTM Program Completion Rate for CMR</td><td>Pharmacy</td><td class='r'>—</td><td class='r'>—</td><td>Not in the public 2027 files; omitted</td></tr>" +
+      "</tbody></table></div>";
+  }
+
+  function renderStars() {
+    const today = S.meta.national.today, p30 = S.meta.national.p30;
+    const q = nationalQuality();
+    const M = STARS_METRICS[state.starsMetric] || STARS_METRICS.p30;
+    const list = Object.values(S.states).slice();
+    const keyFn = { state: r => r.name, mem: r => r.mem, d27: r => r.d27, c30: r => chg(r.d30, r.d27) == null ? 9 : chg(r.d30, r.d27), m4: r => r.m4b }[state.ruleSort.k] || (r => r.mem);
     list.sort((a, b) => { const x = keyFn(a), y = keyFn(b); return (x > y ? 1 : x < y ? -1 : 0) * state.ruleSort.d; });
-    const th = (k, label) => '<th class="sortable" data-sk="' + k + '">' + label + (state.ruleSort.k === k ? (state.ruleSort.d > 0 ? " ↑" : " ↓") : "") + "</th>";
-    const csv = [["State", "Group", "Chance picked", "Members", "Bonus today", "Bonus 2030 if not picked", "ADVaNCE average", "ADVaNCE p5", "ADVaNCE p95", "Share 4+ today", "Share 4+ in 2030"]];
-    list.forEach(r => csv.push([r.name, r.eligible ? "Group " + r.group : "Not eligible", r.eligible ? (r.pick[0] / r.pick[1]) : "", r.mem, r.d27, r.d30, r.adv ? r.adv.mean : "", r.adv ? r.adv.p5 : "", r.adv ? r.adv.p95 : "", r.m4, r.m4b]));
-    const hist = histogram(nat);
+    const csv = [["State", "Members", "Bonus today", "Bonus 2030 projection", "Change", "Share 4+ today", "Share 4+ in 2030"]];
+    list.forEach(r => csv.push([r.name, r.mem, r.d27, r.d30, chg(r.d30, r.d27), r.m4, r.m4b]));
+    const losers = local.filter(c => c.ov27 >= 4 && c.fit && c.fit.y30 && c.fit.y30.rating < 4).sort((a, b) => (b.mem || 0) - (a.mem || 0));
+    const gainers = local.filter(c => c.ov27 < 4 && c.fit && c.fit.y30 && c.fit.y30.rating >= 4);
+    const lcsv = [["Contract", "Name", "Parent", "County members", "2027", "2030 projection", "Bonus today", "Bonus 2030", "Diamond eligibility"]];
+    losers.forEach(c => lcsv.push([c.id, c.name, c.parent, c.mem, c.ov27, c.fit.y30.rating, Math.round(dollars(c.mem || 0, 5)), 0, dClass(c.id).label]));
+    const drop = chg(p30, today);
     main.innerHTML =
-      "<h1>What the 2028 proposed rule would do to quality bonuses</h1>" +
-      "<p class='lede'>These figures are <b>projections</b>, not official 2030 Star Ratings. They hold 2027 measure results constant, drop the reward factor, keep quality-improvement hold-harmless only at 4.5 stars and above, and pay a flat $" + BENCH.toLocaleString() + " per member per month. CMS proposed the rule on November 25, 2026 (CMS-4214-P2); comments were due January 19, 2027. It is not final.</p>" +
-      '<div class="card">' + bars +
-      '<div class="facts"><span>Members in 4-star plans <b>' + pct(q.m4) + " → " + pct(q.m4b) + "</b></span><span>Members in 4.5-star plans <b>" + pct(q.m45) + " → " + pct(q.m45b) + "</b></span><span>Local contracts at 4 stars <b>" + q.c4 + " → " + q.c4b + "</b> of " + q.n + "</span><span><b>" + (q.mem / 1e6).toFixed(2) + " million</b> county-reported members</span></div></div>" +
-      "<h2>By state</h2><p class='lede'>The map and the bonus totals are local MA only: " + S.meta.counts.localRated + " contracts. Regional PPOs, PFFS, and cost plans are in the directory and on contract pages. Alaska, Puerto Rico, and the U.S. Virgin Islands are not eligible for ADVaNCE. Puerto Rico and the Virgin Islands are in the table and not on the map.</p>" +
-      '<div class="controls"><label>Map shows<select id="rm">' + Object.entries(RULE_METRICS).map(([k, m]) => '<option value="' + k + '">' + esc(m.label) + "</option>").join("") + "</select></label></div>" +
-      '<div class="grid-2" style="margin-top:12px"><div class="card"><div class="mh"><span>' + esc(M.label) + '</span><span class="muted">Select a state</span></div>' + svg + ruleLegend(state.ruleMetric) + "</div>" +
-      '<div class="card"><h3>The national total barely depends on which 12 states are picked</h3>' + hist +
-      "<p class='muted'>There are " + S.meta.combos.toLocaleString() + " ways to pick 2 states from each of groups 1–5 and 1 from each of groups 6–7. In " + (state.simRun ? state.simRun.N : S.meta.draws).toLocaleString() + " draws the national bonus ran from " + moneyFull(nat.min) + " to " + moneyFull(nat.max) + ". Ninety percent of draws fell between " + moneyFull(nat.p5) + " and " + moneyFull(nat.p95) + ".</p>" +
-      '<div class="noprint"><p><b>Run the 10,000 draws again in this browser.</b> <span class="muted">About five seconds. The page will pause if the browser will not start a background worker.</span></p>' +
-      '<label><input type="radio" name="simseed" value="pub" checked> Same seed (2026), same draws</label> <label><input type="radio" name="simseed" value="new"> A new random seed</label>' +
-      '<div style="margin-top:8px"><button type="button" class="btn" id="simgo"' + (state.simBusy ? " disabled" : "") + '>Run 10,000 draws</button> <span class="muted" id="simstat">' + esc(state.simLabel) + '</span></div><div class="prog" id="prog"' + (state.simBusy ? "" : " hidden") + "><div></div></div></div></div></div>" +
-      '<div class="card" style="margin-top:14px"><h3>Pick your own 12 states</h3><p class="muted">Choose 2 from each of groups 1–5 and 1 from each of groups 6 and 7. The scenario column then shows that one draw. Unpicked states keep the 2030 Star Rating bonus.</p>' + groups +
-      '<div style="margin-top:8px"><button type="button" class="btn" id="prand">Random eligible draw</button> <button type="button" class="ghost" id="pclr">Clear</button></div>' +
-      (scenario ? "<p>National bonus in this scenario: <b>" + moneyFull(scenario.nat.mean) + "</b> (" + fmtChg(chg(scenario.nat.mean, today)) + " versus today).</p>" : "<p class='muted'>" + (12 - state.pick.length) + " more state" + (12 - state.pick.length === 1 ? "" : "s") + " to pick.</p>") +
+      "<div class='kicker'>Proposed Star Ratings · CY2028 proposed rule</div>" +
+      "<h1>The proposed 2030 Star Ratings would cut quality-bonus dollars by about " + Math.abs(Math.round(drop * 100)) + "%</h1>" +
+      "<p class='lede'>A projection of the Star Rating changes in <a href='" + RULE_URL + "'>" + RULE_CITE + "</a>: 15 measures with new weights, no reward factor, and hold-harmless only at 4.5 stars and above. 2027 measure results are held constant and every contract stays in, including employer-group (EGWP) and D-SNP contracts, which are still rated and still earn the quality bonus. The separate ADVaNCE MA Diamond model is on the <a href='#/diamond'>Diamond Ratings</a> tab.</p>" +
+      limitsPanel("What this projection can’t see", LIMITS_STARS) +
+      '<div class="kpis">' +
+      kpi("Quality bonus today", moneyFull(today), "2027 Star Ratings · local MA") +
+      kpi("Proposed 2030 Star Ratings", moneyFull(p30), "<span class='neg'>" + fmtChg(drop) + "</span> vs today") +
+      kpi("Members in 4-star plans", pct(q.m4) + " → " + pct(q.m4b), "of " + (q.mem / 1e6).toFixed(1) + "M county-reported members") +
+      kpi("Contracts at 4 stars or higher", q.c4 + " → " + q.c4b, "of " + q.n + " local contracts · " + gainers.length + " gain, " + losers.length + " lose") +
       "</div>" +
-      '<div class="card" style="margin-top:14px"><div class="mh"><h3 style="margin:0">All states</h3>' + csvBtn(downloadName("rule-states"), csv) + "</div><div class='tw'><table><thead><tr>" + th("state", "State") + th("p", "Chance") + th("mem", "Members") + th("d27", "Bonus today") + th("c30", "Not picked") + th("adv", "If picked") + (scenario ? "<th>Your scenario</th>" : "") + "<th class='r'>4-star share</th></tr></thead><tbody>" +
+      '<div class="grid-2 mt"><div class="card"><div class="kicker">National quality bonus</div><h3>Bonus dollars fall from ' + money(today) + " to " + money(p30) + "</h3>" +
+      barRow("Today, 2027 Star Ratings", today, null, "var(--navy)", "100%") +
+      barRow("2030 projection, proposed Star Ratings", p30, drop, "var(--accent)", Math.max(0, Math.min(100, 100 * p30 / today)).toFixed(1) + "%") +
+      '<div class="facts"><span>Members in 4.5-star plans <b>' + pct(q.m45) + " → " + pct(q.m45b) + "</b></span><span><b>" + (q.mem / 1e6).toFixed(2) + " million</b> county-reported members</span></div>" +
+      srcLine("CMS 2027 Star Ratings data tables; CMS October 2026 county enrollment; Stars Desk projection at $" + BENCH.toLocaleString() + " PMPM.") + "</div>" +
+      '<div class="card">' + measureSetTable() + srcLine("Proposed weights from " + RULE_CITE + "; 2027 weights from the CMS 2027 Star Ratings technical notes.") + "</div></div>" +
+      '<div class="sect"><div class="kicker">By state</div><h2>Where the proposed Star Ratings bite hardest</h2></div>' +
+      '<div class="grid-2"><div class="card"><div class="mh"><label class="inline">Map shows <select id="sm">' + Object.entries(STARS_METRICS).map(([k, m]) => '<option value="' + k + '">' + esc(m.label) + "</option>").join("") + '</select></label><span class="muted small">Select a state</span></div>' + stateMap(state.starsMetric, M, M.label) + ruleLegend(state.starsMetric) + srcLine("Local MA only; regional PPO, PFFS and cost plans are excluded from dollar totals.") + "</div>" +
+      '<div class="card"><div class="mh"><h3>All states</h3>' + csvBtn(downloadName("stars-states"), csv) + "</div><div class='tw' style='max-height:520px'><table><thead><tr>" + sortHead("state", "State") + sortHead("mem", "Members", 1) + sortHead("d27", "Bonus today", 1) + sortHead("c30", "2030 projection", 1) + sortHead("m4", "4-star share", 1) + "</tr></thead><tbody>" +
       list.map(r => {
         const c30 = chg(r.d30, r.d27);
-        const cad = r.adv ? chg(r.adv.mean, r.d27) : null;
-        return "<tr class='click" + (r.st === state.ruleState ? " sel" : "") + "' data-rs='" + r.st + "'><td>" + esc(r.name) + (r.picked ? " <span class='pill'>Picked</span>" : "") + "<div class='muted'>" + (r.eligible ? "Group " + r.group : "Not eligible") + "</div></td><td>" + (r.eligible ? (100 * r.pick[0] / r.pick[1]).toFixed(1) + "%" : "—") + "</td><td class='r'>" + num(r.mem) + "</td><td class='r'>" + money(r.d27) + "</td><td class='r'>" + money(r.d30) + " <span class='" + clsChg(c30) + "'>" + fmtChg(c30) + "</span></td><td class='r'>" + (r.adv ? money(r.adv.mean) + " <span class='" + clsChg(cad) + "'>" + fmtChg(cad) + "</span><div class='muted'>" + money(r.adv.p5) + " – " + money(r.adv.p95) + "</div>" : "—") + "</td>" +
-          (scenario ? "<td class='r'><b>" + money(r.sc) + "</b></td>" : "") + "<td class='r'>" + pct(r.m4) + " → " + pct(r.m4b) + "</td></tr>";
-      }).join("") + "</tbody></table></div></div>" +
-      parentSection(scenario) +
-      '<div class="note" style="margin-top:14px"><b>What is uncertain.</b> Dollars scale in a straight line with the $' + BENCH.toLocaleString() + " benchmark: 10% higher benchmark, 10% higher dollars. County benchmarks and double-bonus counties are not modeled. The simulation’s middle 90% is the whisker on the national chart and the range in the “if picked” column. 2027 stars are held constant, so a real improvement or decline is not in these figures. MTM comprehensive-medication-review completion, the 15th proposed measure, is not in the 2027 files and is omitted. One cohort is scored per state; D-SNP and employer members are not separated. Employer members are included in the enrollment. The ADVaNCE rescaling weights C14 (blood sugar control) at 1; the proposed Star Rating weight for the same measure is 3. Both are stated in About.</div>";
+        return "<tr class='click" + (r.st === state.ruleState ? " sel" : "") + "' data-rs='" + r.st + "' tabindex='0'><td>" + esc(r.name) + "</td><td class='r'>" + num(r.mem) + "</td><td class='r'>" + money(r.d27) + "</td><td class='r'>" + money(r.d30) + " <span class='" + clsChg(c30) + "'>" + fmtChg(c30) + "</span></td><td class='r'>" + pct(r.m4) + " → " + pct(r.m4b) + "</td></tr>";
+      }).join("") + "</tbody></table></div></div></div>" +
+      starsParentSection() +
+      '<div class="card mt"><div class="mh"><div><div class="kicker">Contracts</div><h3>' + losers.length + " local contracts at 4 stars or higher today would fall below 4 in the 2030 projection</h3></div>" + csvBtn(downloadName("stars-losing-4"), lcsv) + "</div>" +
+      "<div class='tw' style='max-height:460px'><table><thead><tr><th>Contract</th><th>Plan</th><th class='r'>Members</th><th class='r'>2027 → 2030</th><th class='r'>Bonus today</th><th>Diamond eligibility</th></tr></thead><tbody>" +
+      losers.slice(0, 40).map(c => "<tr><td><a href='#/contract/" + c.id + "'>" + c.id + "</a></td><td>" + esc(c.name) + "<div class='muted'>" + esc(c.parent) + "</div></td><td class='r'>" + num(c.mem) + "</td><td class='r'>" + stars(c.ov27) + " → <b>" + stars(c.fit.y30.rating) + "</b></td><td class='r'>" + money(dollars(c.mem || 0, 5)) + "</td><td>" + classPill(c.id) + "</td></tr>").join("") +
+      "</tbody></table></div>" + (losers.length > 40 ? "<p class='muted small'>Largest 40 by members. The CSV has all " + losers.length + ".</p>" : "") + srcLine("CMS 2027 Star Ratings data tables; Stars Desk 2030 projection. Diamond eligibility from CMS December 2026 plan-level enrollment and the CY2027 landscape.") + "</div>";
 
-    document.getElementById("rm").value = state.ruleMetric;
-    document.getElementById("rm").addEventListener("change", e => { state.ruleMetric = e.target.value; render(false); });
-    main.querySelectorAll("[data-sk]").forEach(t => t.addEventListener("click", () => {
-      const k = t.dataset.sk;
-      state.ruleSort = { k, d: state.ruleSort.k === k ? -state.ruleSort.d : (k === "state" ? 1 : -1) };
-      render(false);
-    }));
-    main.querySelectorAll("tr[data-rs]").forEach(r => r.addEventListener("click", () => { state.ruleState = r.dataset.rs; render(false); }));
-    main.querySelectorAll("[data-p]").forEach(b => b.addEventListener("click", () => {
-      const s = b.dataset.p;
-      const g = S.meta.groups.find(x => x[1].indexOf(s) >= 0);
-      if (state.pick.indexOf(s) >= 0) state.pick = state.pick.filter(x => x !== s);
-      else if (state.pick.filter(x => g[1].indexOf(x) >= 0).length < g[2]) state.pick.push(s);
-      render(false);
-    }));
-    document.getElementById("prand").addEventListener("click", () => {
-      state.pick = [];
-      S.meta.groups.forEach(([, sts, k]) => {
-        const a = sts.slice();
-        for (let i = 0; i < k; i++) { const j = i + Math.floor(Math.random() * (a.length - i)); const t = a[i]; a[i] = a[j]; a[j] = t; state.pick.push(a[i]); }
-      });
-      render(false);
+    const sm = document.getElementById("sm");
+    sm.value = state.starsMetric;
+    sm.addEventListener("change", e => { state.starsMetric = e.target.value; render(false); });
+    bindSort();
+    main.querySelectorAll("tr[data-rs]").forEach(r => {
+      const go = () => { state.ruleState = r.dataset.rs; render(false); const el = document.getElementById("spar"); if (el) el.scrollIntoView({ block: "start" }); };
+      r.addEventListener("click", go);
+      r.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
     });
-    document.getElementById("pclr").addEventListener("click", () => { state.pick = []; render(false); });
-    document.getElementById("simgo").addEventListener("click", () => runSim(main.querySelector("input[name=simseed]:checked").value === "new"));
-    const map = main.querySelector("svg.map");
-    bindMap(map, ab => {
+    bindStateMap(main.querySelector("svg.map"), ab => {
       const s = S.states[ab];
       if (!s) return "";
-      const a = advOf(ab);
-      return "<b>" + esc(s.name) + "</b> · " + pickLabel(s) + "<br>Today " + money(s.d27) + "<br>Not picked " + money(s.d30) + " " + fmtChg(chg(s.d30, s.d27)) + (a ? "<br>If picked " + money(a.mean) + " (" + money(a.p5) + " – " + money(a.p95) + ")" : "");
+      return "<b>" + esc(s.name) + "</b><br>Today " + money(s.d27) + "<br>2030 projection " + money(s.d30) + " " + fmtChg(chg(s.d30, s.d27)) + "<br><span class='muted'>4-star share " + pct(s.m4) + " → " + pct(s.m4b) + "</span>";
     });
-    map.addEventListener("click", e => { const p = e.target.closest("[data-a]"); if (p && S.states[p.dataset.a]) { state.ruleState = p.dataset.a; render(false); } });
-    main.querySelectorAll("tr.prow").forEach(r => r.addEventListener("click", () => {
-      const d = main.querySelector('tr[data-d="' + r.dataset.r + '"]');
-      if (d) d.hidden = !d.hidden;
-    }));
     bindCsv(main);
   }
+  function starsParentSection() {
+    const ab = state.ruleState;
+    const st = S.states[ab];
+    if (!st) return '<div class="card mt empty" id="spar"><b>Parent organizations by state.</b> <span class="muted">Select a state on the map or in the table to see each parent organization’s rating and bonus under today’s and the proposed Star Ratings.</span></div>';
+    const rows = S.units.filter(u => u.st === ab).slice().sort((a, b) => b.mem - a.mem);
+    const csv = [["Parent", "Contracts", "Members", "Stars today", "Stars 2030", "Bonus today", "Bonus 2030"]];
+    rows.forEach(u => csv.push([u.parent, u.ids.join(" "), u.mem, u.s27, u.s30, u.d27, u.d30]));
+    return '<div class="card mt" id="spar"><div class="mh"><div><div class="kicker">Parent organizations · ' + esc(st.name) + '</div><h3>' + rows.length + " parent organizations, " + money(st.d27) + " today → " + money(st.d30) + " under the proposed Star Ratings</h3></div>" + csvBtn(downloadName("stars-" + ab), csv) + "</div>" +
+      "<div class='tw' style='max-height:480px'><table><thead><tr><th>Parent organization</th><th class='r'>Members</th><th class='r'>Stars today → 2030</th><th class='r'>Bonus today</th><th class='r'>2030 projection</th></tr></thead><tbody>" +
+      rows.map(u => "<tr><td><b>" + esc(u.parent) + "</b><div class='muted'>" + u.ids.map(id => "<a href='#/contract/" + id + "'>" + id + "</a>").join(", ") + "</div></td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td><td class='r'>" + money(u.d27) + "</td><td class='r'>" + money(u.d30) + " <span class='" + clsChg(u.d30 - u.d27) + "'>" + fmtChg(chg(u.d30, u.d27)) + "</span></td></tr>").join("") +
+      "</tbody></table></div><p class='muted small'>Stars are member-weighted across each parent’s local contracts in the state, including employer-group and D-SNP contracts. <a href='#/diamond?state=" + ab + "'>See " + esc(st.name) + " under the ADVaNCE Diamond model →</a></p></div>";
+  }
+
   function barRow(label, value, change, color, width, p5, p95, today) {
-    const whisker = p5 != null ? '<div class="whisker" style="left:' + (100 * p5 / today).toFixed(1) + "%;width:" + (100 * (p95 - p5) / today).toFixed(1) + '%"></div>' : "";
+    const whisker = p5 != null ? '<div class="whisker" style="left:' + (100 * p5 / today).toFixed(1) + "%;width:" + (100 * (p95 - p5) / today).toFixed(1) + '%" title="5th–95th percentile"></div>' : "";
     return '<div class="sbar"><span>' + label + '</span><div class="track"><div class="fill" style="width:' + width + ";background:" + color + '"></div>' + whisker + '</div><b>' + money(value) + (change == null ? "" : " <span class='" + clsChg(change) + "'>" + fmtChg(change) + "</span>") + "</b></div>";
   }
   function histogram(nat) {
@@ -1165,13 +1309,15 @@
     const hx = Math.max.apply(null, H.map(h => h[2]));
     const lo = H[0][0], hi = H[H.length - 1][1], W = 520, HH = 120;
     const X = v => 16 + (W - 32) * (v - lo) / (hi - lo);
-    let svg = '<svg viewBox="0 0 ' + W + " " + (HH + 28) + '" role="img" aria-label="Distribution of the national bonus">';
+    let svg = '<svg class="hist" viewBox="0 0 ' + W + " " + (HH + 30) + '" role="img" aria-label="Distribution of the national bonus across simulated draws">';
     H.forEach(([a, b, n]) => {
       const h = (HH - 24) * n / hx;
-      svg += '<rect x="' + (X(a) + 1) + '" y="' + (HH - h) + '" width="' + Math.max(1, X(b) - X(a) - 2) + '" height="' + h + '" fill="#3d746c"><title>' + money(a) + "–" + money(b) + ": " + n + " draws</title></rect>";
+      svg += '<rect x="' + (X(a) + 1) + '" y="' + (HH - h) + '" width="' + Math.max(1, X(b) - X(a) - 2) + '" height="' + h + '" fill="var(--navy2)" opacity="0.85"><title>' + money(a) + "–" + money(b) + ": " + n + " draws</title></rect>";
     });
-    svg += '<line x1="' + X(nat.mean) + '" x2="' + X(nat.mean) + '" y1="8" y2="' + HH + '" stroke="#1c2430" stroke-width="2"/>';
-    svg += '<text x="' + (X(nat.mean) + 4) + '" y="14" font-size="11">Average ' + money(nat.mean) + "</text></svg>";
+    svg += '<line x1="16" x2="' + (W - 16) + '" y1="' + HH + '" y2="' + HH + '" stroke="var(--line2)"/>';
+    svg += '<text x="16" y="' + (HH + 16) + '" font-size="11" fill="var(--muted)">' + money(lo) + '</text><text x="' + (W - 16) + '" y="' + (HH + 16) + '" font-size="11" text-anchor="end" fill="var(--muted)">' + money(hi) + "</text>";
+    svg += '<line x1="' + X(nat.mean) + '" x2="' + X(nat.mean) + '" y1="8" y2="' + HH + '" stroke="var(--accent)" stroke-width="2"/>';
+    svg += '<text x="' + (X(nat.mean) + 4) + '" y="14" font-size="11" fill="var(--ink)">Average ' + money(nat.mean) + "</text></svg>";
     return svg;
   }
   function nationalQuality() {
@@ -1187,68 +1333,270 @@
     });
     return { mem, m4: mem ? m4 / mem : null, m45: mem ? m45 / mem : null, m4b: mem ? m4b / mem : null, m45b: mem ? m45b / mem : null, c4, c4b, n: local.length };
   }
-  function parentSection(scenario) {
+
+  function renderDiamond() {
+    if (!DM) { main.innerHTML = "<p>The Diamond data file (data/diamond.js) did not load.</p>"; return; }
+    const nat = natNow();
+    const today = S.meta.national.today, p30 = S.meta.national.p30, mean = nat.mean;
+    const M = DIA_METRICS[state.diaMetric] || DIA_METRICS.adv;
+    const sm = DM.summary.members;
+    const totMem = (sm.G || 0) + (sm.D || 0) + (sm.X || 0);
+    const draws = (state.simRun ? state.simRun.N : DM.meta.draws).toLocaleString();
+    const opt = state.optOut;
+    const stale = opt.length && (!state.simRun || JSON.stringify(state.simRun.optOut || []) !== JSON.stringify(opt.slice().sort()));
+    const scenario = state.pick.length === 12 ? SIMULATE(DSD, 1, 1, null, state.pick.slice(), { optOut: opt }) : null;
+    const bars =
+      barRow("Today, 2027 Star Ratings", today, null, "var(--navy)", "100%") +
+      barRow("2030 Star Ratings, no state picked", p30, chg(p30, today), "var(--slate)", (100 * p30 / today).toFixed(1) + "%") +
+      barRow("2030 with 12 random states in ADVaNCE MA", mean, chg(mean, today), "var(--accent)", Math.max(0, Math.min(100, 100 * mean / today)).toFixed(1) + "%", nat.p5, nat.p95, today);
+    const groups = S.meta.groups.map(([g, sts, k]) => {
+      const n = sts.filter(s => state.pick.indexOf(s) >= 0).length;
+      return '<div class="pickgrp"><span class="pg-h"><b>Group ' + g + "</b> <span class='muted'>pick " + k + (n ? " · " + n + " picked" : "") + "</span></span><span>" +
+        sts.slice().sort().map(s => {
+          const on = state.pick.indexOf(s) >= 0;
+          const full = !on && n >= k;
+          return '<button type="button" class="chip' + (on ? " on" : "") + '" data-p="' + s + '"' + (full ? " disabled" : "") + ' aria-pressed="' + on + '">' + s + "</button>";
+        }).join("") + "</span></div>";
+    }).join("");
+    const list = Object.values(S.states).map(s => {
+      const a = advOf(s.st);
+      const picked = scenario && state.pick.indexOf(s.st) >= 0;
+      const sc = scenario ? (picked && scenario.states[s.st] ? scenario.states[s.st][1] : s.d30) : null;
+      return Object.assign({}, s, { adv: a, sc, picked, coh: stateCohort(s.st) });
+    });
+    const keyFn = {
+      state: r => r.name, mem: r => r.mem, d27: r => r.d27, c30: r => chg(r.d30, r.d27) == null ? 9 : chg(r.d30, r.d27),
+      adv: r => r.adv ? chg(r.adv.mean, r.d27) : 9, p: r => r.eligible ? r.pick[0] / r.pick[1] : -1, dsh: r => r.coh.dShare == null ? -1 : r.coh.dShare
+    }[state.ruleSort.k] || (r => r.mem);
+    list.sort((a, b) => { const x = keyFn(a), y = keyFn(b); return (x > y ? 1 : x < y ? -1 : 0) * state.ruleSort.d; });
+    const csv = [["State", "Group", "Chance picked", "Members", "General Enrollment members", "D-SNP members", "Outside the model", "D-SNP opt-out (scenario)", "Bonus today", "Bonus 2030 if not picked", "ADVaNCE average", "ADVaNCE p5", "ADVaNCE p95"]];
+    list.forEach(r => csv.push([r.name, r.eligible ? "Group " + r.group : "Not eligible", r.eligible ? (r.pick[0] / r.pick[1]) : "", r.mem, r.coh.g, r.coh.d, r.coh.x, opt.indexOf(r.st) >= 0 ? "yes" : "", r.d27, r.d30, r.adv ? r.adv.mean : "", r.adv ? r.adv.p5 : "", r.adv ? r.adv.p95 : ""]));
+    const cls = DM.summary.classes;
+    const clsRows = [
+      ["General Enrollment only", (cls.general || 0), "General Enrollment cohort"],
+      ["D-SNP only", (cls.dsnp || 0), "D-SNP cohort"],
+      ["Mixed plan types", (cls.mixed || 0), "Ineligible plans come out of the weights; D-SNPs split to their own cohort"],
+      ["Employer-only (EGWP)", (cls.egwp || 0), "Out of Diamond (§ 516.100(b)(2)(iv))"],
+      ["Employer-only from 2027", (cls.egwp27 || 0), "Out of Diamond: employer plans, no individual plans in the CY2027 landscape"],
+      ["Ineligible plan types only (I-SNP, MSA)", (cls.ineligible || 0), "Out of Diamond (§ 516.100(b)(2))"],
+      ["No published plan cells", (cls.unknown || 0), "Treated as General Enrollment"]
+    ];
+    const ccsv = [["Contract", "Name", "Parent", "2027 overall", "Diamond eligibility", "Treatment", "Plan mix Dec 2026 (published cells)", "In CY2027 landscape"]];
+    local.forEach(c => ccsv.push([c.id, c.name, c.parent, c.ov27, dClass(c.id).label, dClass(c.id).treat, mixText(c.id), DCON[c.id] && DCON[c.id].in27 ? "yes" : "no"]));
+    const splitN = local.filter(c => { const d = DCON[c.id]; return d && d.mix && d.mix.D && (d.mix.G || d.mix.C) && !d.egwp27; }).length;
+    const optChips = ELIG_STATES.map(s => { const on = opt.indexOf(s) >= 0; return '<button type="button" class="chip' + (on ? " on warnchip" : "") + '" data-oo="' + s + '" aria-pressed="' + on + '" title="' + esc(stateName(s)) + '">' + s + "</button>"; }).join("");
+    const hist = histogram(nat);
+
+    main.innerHTML =
+      "<div class='kicker'>Diamond Ratings · ADVaNCE MA model simulation</div>" +
+      "<h1>ADVaNCE MA would pay about " + money(Math.abs(mean - p30)) + " a year " + (mean >= p30 ? "more" : "less") + " than the proposed 2030 Star Ratings alone, by paying on in-state rank in 12 random states</h1>" +
+      "<p class='lede'>The proposed ADVaNCE MA model (<a href='" + RULE_URL + "'>" + RULE_CITE + "</a>, 42 CFR part 516) would replace Star Ratings payments in 12 randomly selected states with Diamond Ratings. Each parent organization is scored within each state and within its cohort, General Enrollment or D-SNP (§ 516.5 “Cohort”; preamble section VIII.F.3.a), and paid on its rank. Employer group (EGWP), I-SNP, MSA, and regional PPO plans are ineligible (§ 516.100(b)(2)) and stay on Star Ratings. The first Diamond measurement year would be 2029.</p>" +
+      limitsPanel("What no one can see from public data", LIMITS_DIAMOND) +
+      (stale || state.simBusy ? '<div class="note status" role="status">' + (state.simBusy ? "Re-running 10,000 draws with " + opt.length + " D-SNP opt-out" + (opt.length === 1 ? "" : "s") + "… figures below update when it finishes." : "Opt-outs changed. Figures below are from the previous run.") + '<div class="prog" id="prog"><div></div></div></div>' : "") +
+      '<div class="kpis">' +
+      kpi("Quality bonus today", moneyFull(today), "2027 Star Ratings · local MA") +
+      kpi("2030 Star Ratings, no state picked", moneyFull(p30), "<span class='neg'>" + fmtChg(chg(p30, today)) + "</span> vs today") +
+      kpi("With ADVaNCE in 12 states", moneyFull(mean), "90% of draws " + money(nat.p5) + "–" + money(nat.p95)) +
+      kpi("Members in the model", pct((sm.G + sm.D) / totMem), (sm.G / 1e6).toFixed(1) + "M General · " + (sm.D / 1e6).toFixed(1) + "M D-SNP · " + (sm.X / 1e6).toFixed(1) + "M outside") +
+      "</div>" +
+      '<div class="grid-2 mt"><div class="card"><div class="kicker">National quality bonus</div><h3>The national total barely depends on which 12 states are picked</h3>' + bars + hist +
+      "<p class='muted small'>There are " + S.meta.combos.toLocaleString() + " ways to pick 2 states from each of groups 1–5 and 1 from each of groups 6–7 (§ 516.100(e)(1)). In " + draws + " draws the national bonus ran from " + money(nat.min) + " to " + money(nat.max) + "; 90% fell between " + money(nat.p5) + " and " + money(nat.p95) + ".</p>" +
+      '<div class="noprint runbox"><label><input type="radio" name="simseed" value="pub" checked> Same seed (2026)</label> <label><input type="radio" name="simseed" value="new"> New random seed</label> ' +
+      '<button type="button" class="ghost" id="simgo"' + (state.simBusy ? " disabled" : "") + '>Run 10,000 draws</button> <span class="muted small" id="simstat">' + esc(state.simLabel) + "</span></div>" +
+      srcLine("Stars Desk simulation of proposed §§ 516.200–516.230 on 2027 measure results; CMS county and plan enrollment.") + "</div>" +
+      '<div class="card"><div class="kicker">Eligibility and cohorts</div><h3>' + pct(sm.X / totMem) + " of local MA members sit in plans the model excludes</h3>" +
+      "<p class='small'>Every local rated contract is classified from CMS’s December 2026 plan-level enrollment (employer plans have 800-series plan IDs) and SNP Comprehensive Report, then checked against the CY2027 landscape. " + splitN + " contracts mix D-SNPs with other plans and would be split; the D-SNP piece gets a new contract number (§ 516.150(b)(2)) and is assumed to score like its parent.</p>" +
+      "<div class='tw'><table><thead><tr><th>Contract type (local, rated)</th><th class='r'>Contracts</th><th>Treatment</th></tr></thead><tbody>" +
+      clsRows.filter(r => r[1]).map(r => "<tr><td>" + r[0] + "</td><td class='r'>" + r[1] + "</td><td class='small'>" + r[2] + "</td></tr>").join("") + "</tbody></table></div>" +
+      "<div class='cohortbar' aria-label='Members by cohort'><i style='width:" + (100 * sm.G / totMem).toFixed(1) + "%;background:var(--navy)' title='General Enrollment'></i><i style='width:" + (100 * sm.D / totMem).toFixed(1) + "%;background:var(--accent)' title='D-SNP'></i><i style='width:" + (100 * sm.X / totMem).toFixed(1) + "%;background:var(--hn)' title='Outside the model'></i></div>" +
+      "<div class='legend'><span><i style='background:var(--navy)'></i>General Enrollment " + num(sm.G) + "</span><span><i style='background:var(--accent)'></i>D-SNP " + num(sm.D) + "</span><span><i style='background:var(--hn)'></i>Outside the model " + num(sm.X) + "</span></div>" +
+      '<div class="mh mt-s"><span class="muted small">Look up any contract in the Directory or on its contract page.</span>' + csvBtn(downloadName("diamond-eligibility"), ccsv) + "</div>" +
+      srcLine("CMS CPSC enrollment Dec 2026; CMS SNP Comprehensive Report Dec 2026; CMS CY2027 Landscape (Dec 14, 2026 refresh); proposed § 516.100(b), § 516.5, § 516.150(b)(2).") + "</div></div>" +
+      '<div class="grid-2 mt"><div class="card"><div class="kicker">Scenario · State Medicaid D-SNP opt-outs</div><h3>Toggle states whose Medicaid agency opts all D-SNPs out</h3>' +
+      "<p class='small muted'>Under proposed § 516.100(c), a State Medicaid Director can opt every D-SNP in a selected state out of the model; those D-SNPs stay on Star Ratings. CMS would announce opt-outs in October 2027. Changing a toggle re-runs the 10,000 draws in this browser.</p>" +
+      '<div class="chips">' + optChips + '</div><div class="mt-s"><button type="button" class="ghost" id="ooclr"' + (opt.length ? "" : " disabled") + ">Clear opt-outs</button> <span class='muted small'>" + (opt.length ? opt.length + " state" + (opt.length === 1 ? "" : "s") + " opted out: " + opt.join(", ") : "None opted out (default)") + "</span></div></div>" +
+      '<div class="card"><div class="kicker">Scenario · Pick your own 12 states</div><h3>' + (scenario ? "Your 12 states: national bonus " + money(scenario.nat.mean) + " (" + fmtChg(chg(scenario.nat.mean, today)) + " vs today)" : "Choose 2 from each of groups 1–5 and 1 from each of groups 6–7") + "</h3>" + groups +
+      '<div class="mt-s"><button type="button" class="ghost" id="prand">Random eligible draw</button> <button type="button" class="ghost" id="pclr">Clear</button> <span class="muted small">' + (scenario ? "The scenario column and parent table show this one draw." : (12 - state.pick.length) + " more to pick") + "</span></div></div></div>" +
+      '<div class="sect"><div class="kicker">By state</div><h2>Picked versus not picked, state by state</h2></div>' +
+      '<div class="grid-2"><div class="card"><div class="mh"><label class="inline">Map shows <select id="dm">' + Object.entries(DIA_METRICS).map(([k, m]) => '<option value="' + k + '">' + esc(m.label) + "</option>").join("") + '</select></label><span class="muted small">Select a state</span></div>' + stateMap(state.diaMetric, M, M.label) + ruleLegend(state.diaMetric) + srcLine("Alaska (fewer than 1,000 eligible enrollees) and the territories are not eligible (§ 516.100(e)).") + "</div>" +
+      '<div class="card"><div class="mh"><h3>All states</h3>' + csvBtn(downloadName("diamond-states"), csv) + "</div><div class='tw' style='max-height:560px'><table><thead><tr>" + sortHead("state", "State") + sortHead("p", "Chance", 1) + sortHead("d27", "Today", 1) + sortHead("c30", "Not picked", 1) + sortHead("adv", "If picked", 1) + (scenario ? "<th class='r'>Your scenario</th>" : "") + sortHead("dsh", "D-SNP share", 1) + "</tr></thead><tbody>" +
+      list.map(r => {
+        const c30 = chg(r.d30, r.d27);
+        const cad = r.adv ? chg(r.adv.mean, r.d27) : null;
+        return "<tr class='click" + (r.st === state.ruleState ? " sel" : "") + "' data-rs='" + r.st + "' tabindex='0'><td>" + esc(r.name) + (r.picked ? " <span class='pill'>Picked</span>" : "") + (opt.indexOf(r.st) >= 0 ? " <span class='pill warn'>D-SNP opt-out</span>" : "") + "<div class='muted'>" + (r.eligible ? "Group " + r.group : "Not eligible") + "</div></td><td class='r'>" + (r.eligible ? (100 * r.pick[0] / r.pick[1]).toFixed(1) + "%" : "—") + "</td><td class='r'>" + money(r.d27) + "</td><td class='r'>" + money(r.d30) + " <span class='" + clsChg(c30) + "'>" + fmtChg(c30) + "</span></td><td class='r'>" + (r.adv ? money(r.adv.mean) + " <span class='" + clsChg(cad) + "'>" + fmtChg(cad) + "</span><div class='muted'>" + money(r.adv.p5) + " – " + money(r.adv.p95) + "</div>" : "—") + "</td>" +
+          (scenario ? "<td class='r'><b>" + money(r.sc) + "</b></td>" : "") + "<td class='r'>" + pct(r.coh.dShare) + "</td></tr>";
+      }).join("") + "</tbody></table></div></div></div>" +
+      diaParentSection(scenario) +
+      parentDrill(scenario);
+
+    const dm = document.getElementById("dm");
+    dm.value = state.diaMetric;
+    dm.addEventListener("change", e => { state.diaMetric = e.target.value; render(false); });
+    bindSort();
+    main.querySelectorAll("tr[data-rs]").forEach(r => {
+      const go = () => { state.ruleState = r.dataset.rs; render(false); const el = document.getElementById("dpar"); if (el) el.scrollIntoView({ block: "start" }); };
+      r.addEventListener("click", go);
+      r.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+    });
+    main.querySelectorAll("[data-p]").forEach(b => b.addEventListener("click", () => {
+      const s = b.dataset.p;
+      const g = S.meta.groups.find(x => x[1].indexOf(s) >= 0);
+      if (state.pick.indexOf(s) >= 0) state.pick = state.pick.filter(x => x !== s);
+      else if (state.pick.filter(x => g[1].indexOf(x) >= 0).length < g[2]) state.pick.push(s);
+      render(false);
+    }));
+    main.querySelectorAll("[data-oo]").forEach(b => b.addEventListener("click", () => {
+      const s = b.dataset.oo;
+      state.optOut = state.optOut.indexOf(s) >= 0 ? state.optOut.filter(x => x !== s) : state.optOut.concat([s]).sort();
+      onOptOutChange();
+    }));
+    document.getElementById("ooclr").addEventListener("click", () => { state.optOut = []; onOptOutChange(); });
+    document.getElementById("prand").addEventListener("click", () => {
+      state.pick = [];
+      S.meta.groups.forEach(([, sts, k]) => {
+        const a = sts.slice();
+        for (let i = 0; i < k; i++) { const j = i + Math.floor(Math.random() * (a.length - i)); const t = a[i]; a[i] = a[j]; a[j] = t; state.pick.push(a[i]); }
+      });
+      render(false);
+    });
+    document.getElementById("pclr").addEventListener("click", () => { state.pick = []; render(false); });
+    document.getElementById("simgo").addEventListener("click", () => runSim(main.querySelector("input[name=simseed]:checked").value === "new"));
+    bindStateMap(main.querySelector("svg.map"), ab => {
+      const s = S.states[ab];
+      if (!s) return "";
+      const a = advOf(ab);
+      return "<b>" + esc(s.name) + "</b> · " + pickLabel(s) + "<br>Today " + money(s.d27) + "<br>Not picked " + money(s.d30) + " " + fmtChg(chg(s.d30, s.d27)) + (a ? "<br>If picked " + money(a.mean) + " (" + money(a.p5) + " – " + money(a.p95) + ")" : "") + "<br><span class='muted'>D-SNP cohort " + pct(stateCohort(ab).dShare) + " of members</span>";
+    });
+    main.querySelectorAll("tr.prow").forEach(r => {
+      const go = () => { const d = main.querySelector('tr[data-d="' + r.dataset.r + '"]'); if (d) { d.hidden = !d.hidden; r.setAttribute("aria-expanded", String(!d.hidden)); } };
+      r.addEventListener("click", e => { if (e.target.closest("a")) return; go(); });
+      r.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+    });
+    const ps = document.getElementById("dparent");
+    if (ps) ps.addEventListener("change", () => { state.diaParent = ps.value; render(false); const el = document.getElementById("pdrill"); if (el) el.scrollIntoView({ block: "start" }); });
+    main.querySelectorAll("tr[data-rs2]").forEach(r => r.addEventListener("click", () => { state.ruleState = r.dataset.rs2; render(false); const el = document.getElementById("dpar"); if (el) el.scrollIntoView({ block: "start" }); }));
+    main.querySelectorAll("[data-goparent]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); state.diaParent = a.dataset.goparent; render(false); const el = document.getElementById("pdrill"); if (el) el.scrollIntoView({ block: "start" }); }));
+    bindCsv(main);
+  }
+  function onOptOutChange() {
+    state.simRun = null;
+    if (!state.optOut.length) { state.simLabel = "Published draw: 10,000 simulations, seed 2026, no D-SNP opt-outs"; render(false); return; }
+    runSim(false);
+  }
+
+  function cohortRows(parent, ab, scen) {
+    const key = parent.trim() + "|" + ab;
+    const us = (dByPS[key] || []).slice().sort((a, b) => a.cohort === b.cohort ? 0 : a.cohort === "G" ? -1 : 1);
+    const opt = state.optOut.indexOf(ab) >= 0;
+    let html = "<table class='sub'><thead><tr><th>Cohort</th><th>Contracts (members in cohort)</th><th class='r'>Members</th><th class='r'>Stars today → 2030</th><th class='r'>Diamond</th><th class='r'>In-state rank</th><th class='r'>Points (5th–95th)</th><th class='r'>Rebate</th><th class='r'>If picked</th></tr></thead><tbody>";
+    us.forEach(u => {
+      const s = scen ? (scen.units[u.i] || scen.units[String(u.i)] || null) : unitSim(u);
+      const out = u.cohort === "D" && opt;
+      const idl = u.ids.map(([id, n, sp]) => "<a href='#/contract/" + id + "'>" + id + "</a>" + (sp ? "<sup title='D-SNP piece split from a mixed contract; new contract number under § 516.150(b)(2); assumed to score like the parent contract'>split</sup>" : "") + " <span class='muted'>(" + num(n) + ")</span>").join(", ");
+      html += "<tr><td><b>" + COH[u.cohort] + "</b>" + (out ? "<div class='muted'>Opted out; stays on Star Ratings</div>" : !u.elig ? "<div class='muted'>Low enrollment or too few measures: fixed +3.5 points, 65% rebate</div>" : "") + "</td><td>" + idl + "</td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td><td class='r'>" + (!out && s && s[10] != null ? s[10].toFixed(2) : "—") + "</td><td class='r'>" + (!out && s && s[8] != null ? (s[8] === s[9] ? s[8] : s[8] + "–" + s[9]) : "—") + "</td><td class='r'>" + (out ? u.q30.toFixed(1) : s ? s[1].toFixed(1) + (s[2] !== s[3] ? " <span class='muted'>(" + s[2].toFixed(1) + "–" + s[3].toFixed(1) + ")</span>" : "") : "—") + "</td><td class='r'>" + (out ? "—" : s ? Math.round(s[4]) + "%" : "—") + "</td><td class='r'><b>" + money(out ? u.d30 : s ? s[5] : null) + "</b></td></tr>";
+    });
+    const r = DREST[key];
+    if (r && r.mem > 0) {
+      const by = Object.entries(r.by || {}).sort((a, b) => b[1] - a[1]).map(([b, n]) => BUCKET[b] + " " + num(n)).join(" · ");
+      html += "<tr class='muted'><td><b>Outside the model</b><div>Ineligible plans stay on Star Ratings</div></td><td>" + (by || "Employer or other ineligible plans") + "</td><td class='r'>" + num(r.mem) + "</td><td></td><td class='r'>—</td><td></td><td class='r'>—</td><td></td><td class='r'>" + money(r.d30) + "</td></tr>";
+    }
+    return html + "</tbody></table>";
+  }
+  function diaParentSection(scenario) {
     const ab = state.ruleState;
     const st = S.states[ab];
-    if (!st) return "";
+    if (!st) return '<div class="card mt empty" id="dpar"><b>Parent organizations by state.</b> <span class="muted">Select a state on the map or in the table to see each parent organization’s cohorts, Diamond scores, in-state rank, and bonus today, under 2030 Star Ratings, and if the state is picked.</span></div>';
     const rows = S.units.filter(u => u.st === ab).slice().sort((a, b) => b.mem - a.mem);
     const here = scenario && state.pick.indexOf(ab) >= 0;
-    const csv = [["Parent", "Contracts", "Members", "Stars today", "Stars 2030", "Bonus today", "Bonus 2030", "ADVaNCE average dollars", "ADVaNCE points", "Diamond", "Eligible"]];
+    const csv = [["Parent", "Cohort", "Contracts", "Members", "Stars today", "Stars 2030", "Bonus today", "Bonus 2030", "ADVaNCE average dollars", "ADVaNCE points", "Diamond", "Scored"]];
     let t27 = 0, t30 = 0, tA = 0;
     const body = rows.map((u, ix) => {
-      const base = unitSim(u);
-      let s = base;
-      if (here && scenario) {
-        const i = S.simdata.units.findIndex(x => S.simdata.parents[x[0]] === u.parent && x[1] === ab);
-        s = i >= 0 ? (scenario.units[i] || scenario.units[String(i)] || null) : null;
-      }
       t27 += u.d27; t30 += u.d30;
-      const adv = s ? s[5] : null;
+      const adv = st.eligible ? psAdvance(u.parent, ab, here ? scenario : null) : null;
       if (adv != null) tA += adv;
-      csv.push([u.parent, u.ids.join(" "), u.mem, u.s27, u.s30, u.d27, u.d30, adv == null ? "" : Math.round(adv), s ? s[1] : "", s && s[10] != null ? s[10] : "", u.elig ? "yes" : "no"]);
-      const low = !u.elig;
-      return '<tr class="prow click" data-r="' + ix + '"><td><b>' + esc(u.parent) + "</b><div class='muted'>" + u.ids.map(id => "<a href='#/contract/" + id + "'>" + id + "</a>").join(", ") + "</div></td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td><td class='r'>" + (s && s[10] != null ? s[10].toFixed(2) : "—") + "</td><td class='r'>" + money(u.d27) + "</td><td class='r'>" + money(u.d30) + " <span class='" + clsChg(u.d30 - u.d27) + "'>" + fmtChg(chg(u.d30, u.d27)) + "</span></td><td class='r'>" + (adv == null ? "—" : "<b>" + money(adv) + "</b>") + "</td></tr>" +
-        '<tr data-d="' + ix + '" hidden><td colspan="7"><div class="facts"><span>Points today / 2030 / ADVaNCE <b>' + u.q27.toFixed(2) + " / " + u.q30.toFixed(2) + " / " + (s ? s[1].toFixed(2) : "—") + "</b></span><span>Rebate <b>" + u.r27 + "% / " + u.r30 + "% / " + (s ? Math.round(s[4]) + "%" : "—") + "</b></span><span>Rank <b>" + (s && s[8] != null ? s[8] + "–" + s[9] : "—") + "</b></span>" + (s && s[6] != null ? "<span>ADVaNCE dollars, 5th–95th <b>" + money(s[6]) + " – " + money(s[7]) + "</b></span>" : "") + "</div>" +
-        (low ? "<p class='muted'>Fixed +3.5 points and a 65% rebate. That applies when the parent has fewer than 500 members in the state, or fewer than 6 of the 12 non-improvement ADVaNCE measures.</p>" : "") + "</td></tr>";
+      const key = u.parent.trim() + "|" + ab;
+      const us = dByPS[key] || [];
+      us.forEach(x => { const s = here ? (scenario.units[x.i] || null) : unitSim(x); csv.push([u.parent, COH[x.cohort], x.ids.map(i => i[0]).join(" "), x.mem, x.s27, x.s30, x.d27, x.d30, s ? Math.round(s[5]) : "", s ? s[1] : "", s && s[10] != null ? s[10] : "", x.elig ? "yes" : "no"]); });
+      if (DREST[key] && DREST[key].mem > 0) csv.push([u.parent, "Outside the model", "", DREST[key].mem, "", "", DREST[key].d27, DREST[key].d30, DREST[key].d30, "", "", ""]);
+      const cohTags = us.map(x => "<span class='tag " + (x.cohort === "D" ? "tag-d" : "tag-g") + "'>" + (x.cohort === "D" ? "D-SNP" : "General") + "</span>").join("") + (DREST[key] && DREST[key].mem > 0 ? "<span class='tag tag-x'>Outside</span>" : "");
+      return '<tr class="prow click" data-r="' + ix + '" tabindex="0" aria-expanded="false"><td><b>' + esc(u.parent) + "</b> " + cohTags + "<div class='muted'>" + u.ids.map(id => "<a href='#/contract/" + id + "'>" + id + "</a>").join(", ") + " · <a href='#' data-goparent='" + esc(u.parent.trim()) + "'>all states</a></div></td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td><td class='r'>" + money(u.d27) + "</td><td class='r'>" + money(u.d30) + " <span class='" + clsChg(u.d30 - u.d27) + "'>" + fmtChg(chg(u.d30, u.d27)) + "</span></td><td class='r'>" + (adv == null ? "—" : "<b>" + money(adv) + "</b> <span class='" + clsChg(adv - u.d27) + "'>" + fmtChg(chg(adv, u.d27)) + "</span>") + "</td></tr>" +
+        '<tr data-d="' + ix + '" hidden><td colspan="6" class="drawer">' + cohortRows(u.parent, ab, here ? scenario : null) + "</td></tr>";
     }).join("");
     const a = advOf(ab);
-    return "<h2>Parent organizations in " + esc(st.name) + "</h2>" +
-      '<div class="kpis"><div class="kpi"><span class="muted">Bonus today</span><b>' + moneyFull(st.d27) + "</b><span class='muted'>" + st.parents + " parents · " + num(st.mem) + " members</span></div>" +
-      '<div class="kpi"><span class="muted">2030 projection, not picked</span><b>' + moneyFull(st.d30) + "</b><span class='" + clsChg(chg(st.d30, st.d27)) + "'>" + fmtChg(chg(st.d30, st.d27)) + "</span></div>" +
-      '<div class="kpi"><span class="muted">If picked, simulation average</span><b>' + (a ? moneyFull(a.mean) : "—") + "</b><span class='muted'>" + (a ? money(a.p5) + " – " + money(a.p95) : "Not eligible") + "</span></div>" +
-      '<div class="kpi"><span class="muted">Chance picked</span><b>' + (st.eligible ? (100 * st.pick[0] / st.pick[1]).toFixed(1) + "%" : "—") + "</b><span class='muted'>" + pickLabel(st) + "</span></div></div>" +
-      '<div class="card" style="margin-top:12px"><div class="mh"><h3 style="margin:0">Select a row for the range</h3>' + csvBtn(downloadName("rule-" + ab), csv) + "</div><div class='tw'><table><thead><tr><th>Parent</th><th class='r'>Members</th><th class='r'>Stars today → 2030</th><th class='r'>Diamond</th><th class='r'>Bonus today</th><th class='r'>2030 Stars</th><th class='r'>" + (here ? "Your scenario" : "If picked, average") + "</th></tr></thead><tbody>" + body +
-      "</tbody><tfoot><tr><td><b>All parents</b></td><td class='r'><b>" + num(st.mem) + "</b></td><td></td><td></td><td class='r'><b>" + money(t27) + "</b></td><td class='r'><b>" + money(t30) + "</b></td><td class='r'><b>" + (st.eligible ? money(tA) : "—") + "</b></td></tr></tfoot></table></div></div>";
+    const coh = stateCohort(ab);
+    return '<div class="sect" id="dpar"><div class="kicker">Parent organizations · ' + esc(st.name) + "</div><h2>" + esc(st.name) + ": " + rows.length + " parent organizations compete in " + (coh.d ? "two cohorts" : "one cohort") + "</h2></div>" +
+      '<div class="kpis">' + kpi("Bonus today", moneyFull(st.d27), st.parents + " parents · " + num(st.mem) + " members") +
+      kpi("2030 Star Ratings, not picked", moneyFull(st.d30), "<span class='" + clsChg(chg(st.d30, st.d27)) + "'>" + fmtChg(chg(st.d30, st.d27)) + "</span> vs today") +
+      kpi(here ? "Your scenario (picked)" : "If picked, simulation average", here ? moneyFull(scenario.states[ab] ? scenario.states[ab][1] : null) : a ? moneyFull(a.mean) : "—", here ? "One draw" : a ? money(a.p5) + " – " + money(a.p95) : "Not eligible") +
+      kpi("Chance picked", st.eligible ? (100 * st.pick[0] / st.pick[1]).toFixed(1) + "%" : "—", pickLabel(st) + (state.optOut.indexOf(ab) >= 0 ? " · D-SNPs opted out" : "")) + "</div>" +
+      '<div class="card mt"><div class="mh"><h3>Select a row to see its cohorts, Diamond score, and in-state rank</h3>' + csvBtn(downloadName("diamond-" + ab), csv) + "</div><div class='tw'><table><thead><tr><th>Parent organization</th><th class='r'>Members</th><th class='r'>Stars today → 2030</th><th class='r'>Bonus today</th><th class='r'>2030 Star Ratings</th><th class='r'>" + (here ? "Your scenario" : "If picked, average") + "</th></tr></thead><tbody>" + body +
+      "</tbody><tfoot><tr><td><b>All parent organizations</b></td><td class='r'><b>" + num(st.mem) + "</b></td><td></td><td class='r'><b>" + money(t27) + "</b></td><td class='r'><b>" + money(t30) + "</b></td><td class='r'><b>" + (st.eligible ? money(tA) : "—") + "</b></td></tr></tfoot></table></div>" +
+      "<p class='muted small'>Members: General Enrollment " + num(coh.g) + " · D-SNP " + num(coh.d) + " · outside the model " + num(coh.x) + ". Within a state and cohort, three or more scored organizations are spread from 0 to 5 bonus points; two organizations split or tie depending on how close their Diamonds are; a lone organization gets 5 points if it is at or above the cohort’s enrollment-weighted average across picked states (§ 516.230(b)). Fewer than 500 members in a cohort and state is low enrollment (§ 516.5): fixed +3.5 points. Ineligible plans keep the 2030 Star Ratings bonus.</p>" +
+      srcLine("Stars Desk simulation; " + RULE_CITE + "; CMS 2027 Star Ratings; CMS enrollment Oct and Dec 2026.") + "</div>";
+  }
+  function parentDrill(scenario) {
+    const opts = Object.keys(DPI).map(p => { let m = 0; S.units.forEach(u => { if (u.parent.trim() === p) m += u.mem; }); return [p, m]; }).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);
+    const p = state.diaParent;
+    let body = "";
+    if (!p || DPI[p] == null) body = "<p class='muted'>Choose any parent organization to see every state it operates in: bonus today, under the proposed 2030 Star Ratings, and if each state were picked for ADVaNCE MA, by cohort.</p>";
+    else {
+      const rows = S.units.filter(u => u.parent.trim() === p).sort((a, b) => b.mem - a.mem);
+      const pi = DPI[p];
+      const r = curSim() && curSim().parents[pi];
+      let t27 = 0, t30 = 0;
+      const csv = [["State", "Chance picked", "Members", "General Enrollment members", "D-SNP members", "Outside the model", "Bonus today", "Bonus 2030 Star Ratings", "If picked (ADVaNCE average)"]];
+      const trs = rows.map(u => {
+        const s = S.states[u.st];
+        t27 += u.d27; t30 += u.d30;
+        const us = dByPS[p + "|" + u.st] || [];
+        const g = us.filter(x => x.cohort === "G").reduce((t, x) => t + x.mem, 0), d = us.filter(x => x.cohort === "D").reduce((t, x) => t + x.mem, 0);
+        const x = DREST[p + "|" + u.st] ? Math.max(0, DREST[p + "|" + u.st].mem) : 0;
+        const adv = s && s.eligible ? psAdvance(p, u.st, null) : null;
+        csv.push([s ? s.name : u.st, s && s.eligible ? s.pick[0] / s.pick[1] : "", u.mem, g, d, x, u.d27, u.d30, adv == null ? "" : Math.round(adv)]);
+        return "<tr class='click' data-rs2='" + u.st + "' tabindex='0'><td>" + esc(s ? s.name : u.st) + "<div class='muted'>" + (s && s.eligible ? (100 * s.pick[0] / s.pick[1]).toFixed(1) + "% chance picked" : "Not eligible") + "</div></td><td class='r'>" + num(u.mem) + "</td><td class='r small'>" + num(g) + " / " + num(d) + " / " + num(x) + "</td><td class='r'>" + money(u.d27) + "</td><td class='r'>" + money(u.d30) + " <span class='" + clsChg(u.d30 - u.d27) + "'>" + fmtChg(chg(u.d30, u.d27)) + "</span></td><td class='r'>" + (adv == null ? "—" : "<b>" + money(adv) + "</b> <span class='" + clsChg(adv - u.d27) + "'>" + fmtChg(chg(adv, u.d27)) + "</span>") + "</td></tr>";
+      }).join("");
+      body = '<div class="kpis">' + kpi("Bonus today", moneyFull(t27), rows.length + " state" + (rows.length === 1 ? "" : "s") + " · " + num(rows.reduce((t, u) => t + u.mem, 0)) + " members") +
+        kpi("Proposed 2030 Star Ratings", moneyFull(t30), "<span class='" + clsChg(chg(t30, t27)) + "'>" + fmtChg(chg(t30, t27)) + "</span> vs today") +
+        kpi("Expected with ADVaNCE MA", r ? moneyFull(r[0]) : "—", r && r[1] != null ? "90% of draws " + money(r[1]) + "–" + money(r[2]) : "Average across all draws, picked or not") +
+        kpi("Change, ADVaNCE vs 2030 Stars", r ? fmtChg(chg(r[0], t30)) : "—", "Gain or loss from in-state ranking") + "</div>" +
+        '<div class="mh mt-s"><span class="muted small">Members column: General Enrollment / D-SNP / outside the model. “If picked” is the average across draws in which that state is picked.</span>' + csvBtn(downloadName("diamond-parent"), csv) + "</div>" +
+        "<div class='tw'><table><thead><tr><th>State</th><th class='r'>Members</th><th class='r'>General / D-SNP / outside</th><th class='r'>Bonus today</th><th class='r'>2030 Star Ratings</th><th class='r'>If picked</th></tr></thead><tbody>" + trs + "</tbody></table></div>";
+    }
+    return '<div class="card mt" id="pdrill"><div class="kicker">Parent organization drill-down</div><h3>Today versus the proposed 2030 Star Ratings versus ADVaNCE MA, for any parent organization</h3>' +
+      '<label class="inline">Parent organization <select id="dparent"><option value="">Choose a parent organization</option>' + opts.map(([n, m]) => '<option value="' + esc(n) + '"' + (n === p ? " selected" : "") + ">" + esc(n) + " (" + num(m) + ")</option>").join("") + "</select></label>" + body +
+      srcLine("Stars Desk simulation; the expected value averages all " + (curSim() ? curSim().N : DM.meta.draws).toLocaleString() + " draws, including draws in which none of the parent’s states is picked.") + "</div>";
   }
 
   function runSim(fresh) {
     if (state.simBusy) return;
     state.simBusy = true;
     const seed = fresh ? (1 + Math.floor(Math.random() * 2e9)) : 2026;
-    const stat = document.getElementById("simstat");
-    const prog = document.getElementById("prog");
-    if (prog) prog.hidden = false;
+    const optOut = state.optOut.slice();
+    if (state.view === "diamond") render(false);
     const done = res => {
-      state.simRun = res;
       state.simBusy = false;
-      state.simLabel = fresh ? "Your draw: 10,000 simulations, seed " + seed : "Re-run of the published seed (2026)";
-      render(false);
+      if (JSON.stringify(optOut) !== JSON.stringify(state.optOut)) { runSim(fresh); return; }
+      state.simRun = res;
+      state.simLabel = (fresh ? "Your draw: 10,000 simulations, seed " + seed : "10,000 simulations, seed 2026") + (optOut.length ? ", D-SNP opt-outs: " + optOut.join(", ") : ", no D-SNP opt-outs");
+      if (state.view === "diamond") render(false);
     };
     const tick = f => {
-      const bar = prog && prog.firstElementChild;
+      const bar = document.querySelector("#prog > div");
       if (bar) bar.style.width = (100 * f).toFixed(0) + "%";
+      const stat = document.getElementById("simstat");
       if (stat) stat.textContent = "Running… " + Math.round(100 * f) + "%";
     };
     try {
-      const src = SIMULATE.toString() + ";self.onmessage=e=>{const r=SIMULATE(e.data.SD,e.data.N,e.data.seed,(d,n)=>self.postMessage({p:d/n}));self.postMessage({done:r})};";
+      const src = SIMULATE.toString() + ";self.onmessage=e=>{const r=SIMULATE(e.data.SD,e.data.N,e.data.seed,(d,n)=>self.postMessage({p:d/n}),null,e.data.opts);self.postMessage({done:r})};";
       const worker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
       worker.onmessage = e => { if (e.data.done) { worker.terminate(); done(e.data.done); } else tick(e.data.p); };
       worker.onerror = () => { worker.terminate(); fallback(); };
-      worker.postMessage({ SD: S.simdata, N: 10000, seed });
+      worker.postMessage({ SD: DSD, N: 10000, seed, opts: { optOut } });
     } catch (err) { fallback(); }
     function fallback() {
+      const stat = document.getElementById("simstat");
       if (stat) stat.textContent = "Running in the page. This browser blocked a background worker, so the page will pause for a few seconds.";
-      setTimeout(() => done(SIMULATE(S.simdata, 10000, seed)), 60);
+      setTimeout(() => done(SIMULATE(DSD, 10000, seed, null, null, { optOut })), 60);
     }
   }
 
@@ -1260,74 +1608,44 @@
     const n = S.meta.counts;
     const excludedCsv = [["Contract", "Name", "Parent", "Type", "Scope", "Reason", "Oct enrollment", "County members"]];
     S.excluded.forEach(c => excludedCsv.push([c.id, c.name, c.parent, c.orgType, c.scope, c.reason, c.enr, c.mem]));
-    const four = S.meta.previouslyUnlistedLocal.map(id => byId[id]).filter(Boolean);
+    const nAdded = S.meta.previouslyUnlistedLocal.length;
+    const srcs = S.meta.sources.concat(DM ? DM.meta.sources : []);
     main.innerHTML =
-      "<h1>About this desk</h1>" +
-      "<p class='lede'>Stars Desk is a static workbook for Medicare Advantage Star Ratings. It opens in a browser with no login and no server. Every number is calculated from public CMS files or labeled as a projection. Nothing here is an official CMS rating except the 2026 and 2027 stars CMS published.</p>" +
+      "<div class='kicker'>About</div><h1>About this desk</h1>" +
+      "<p class='lede'>Stars Desk is a static workbook for Medicare Advantage Star Ratings. It opens in a browser with no login and no server. Every number is calculated from public CMS files or labeled as a projection. Nothing here is an official CMS rating except the 2026 and 2027 stars CMS published. It uses no plan, employer, or member data.</p>" +
       "<h2>What is included</h2>" +
-      '<div class="card"><div class="kpis"><div class="kpi"><span class="muted">Rows in the 2027 summary</span><b>' + n.summaryRows + "</b></div><div class='kpi'><span class='muted'>With a 2027 overall rating</span><b>" + n.overallRated + "</b></div><div class='kpi'><span class='muted'>Local MA, the default</span><b>" + n.localRated + "</b></div><div class='kpi'><span class='muted'>No overall rating</span><b>" + n.excluded + "</b></div></div>" +
-      "<ul><li><b>Local MA (" + n.localRated + ").</b> Local CCP contracts — HMO, HMO-POS, and local PPO — with a numeric 2027 overall rating. This is the default on the atlas and the only set in the bonus totals and the ADVaNCE simulation. An earlier public tally of the same files listed 486. The four it left out are " + four.map(c => "<a href='#/contract/" + c.id + "'>" + c.id + "</a> (" + esc(c.name) + ", " + esc(c.parent) + ", " + stars(c.ov27) + ")").join("; ") + ".</li>" +
-      "<li><b>Regional PPO (" + n.regionalRated + ") and PFFS (" + n.pffsRated + ").</b> They have overall ratings and are Medicare Advantage. Search, the directory, contract pages, and the “All rated” map include them. Their illustrative dollars are not added into the state totals, so those totals stay comparable to a local-MA baseline.</li>" +
+      '<div class="card"><div class="kpis">' + kpi("Rows in the 2027 summary", n.summaryRows, "") + kpi("With a 2027 overall rating", n.overallRated, "") + kpi("Local MA, the default", n.localRated, "") + kpi("No overall rating", n.excluded, "") + "</div>" +
+      "<ul><li><b>Local MA (" + n.localRated + ").</b> Local CCP contracts — HMO, HMO-POS, and local PPO — with a numeric 2027 overall rating. This is the default on the atlas and the only set in the bonus totals and the ADVaNCE simulation.</li>" +
+      "<li><b>Regional PPO (" + n.regionalRated + ") and PFFS (" + n.pffsRated + ").</b> They have overall ratings and are Medicare Advantage. Search, the directory, contract pages, and the “All rated” map include them. Their illustrative dollars are not added into the state totals, so those totals stay comparable to a local-MA baseline. Regional PPOs are ineligible for ADVaNCE MA; PFFS is an eligible plan type but is not modeled here.</li>" +
       "<li><b>1876 cost plans (" + n.costRated + ").</b> CMS rated them. They are not paid the MA quality bonus. Ratings and enrollment are shown; dollars are not.</li>" +
       "<li><b>No overall rating (" + n.excluded + ").</b> Prescription drug plans, Medicare savings accounts, the employer PDP, and MA contracts CMS marked not applicable or not enough data. Each one is listed below with the reason. None is dropped silently.</li></ul>" +
-      "<p>Switching the atlas to “All rated” puts the " + (n.overallRated - n.localRated) + " non-local rated contracts on the map. The rule page does not, and it says so.</p></div>" +
+      "<p>Switching the atlas to “All rated” puts the " + (n.overallRated - n.localRated) + " non-local rated contracts on the map. The Star Ratings and Diamond tabs do not, and they say so.</p></div>" +
+      "<h2>Contract count versus an earlier public tally</h2>" +
+      "<div class='card'><p>An earlier public tally of the same 2027 CMS files listed 486 local MA contracts with an overall rating. This desk counts " + n.localRated + ". The " + nAdded + " additional contracts are local contracts with a numeric 2027 overall rating that the earlier tally left out. Including them changes the member-weighted average and the bonus total in every state where they have members, and it moves the reward-factor cutoffs slightly (see Limits). Published 2027 stars do not change. Every contract is searchable and in the Directory.</p></div>" +
       "<h2>Contracts with no 2027 overall rating</h2>" +
       '<div class="card"><div class="mh"><h3 style="margin:0">' + n.excluded + " contracts outside the rated set</h3>" + csvBtn(downloadName("excluded"), excludedCsv) + "</div><div class='tw' style='max-height:360px'><table><thead><tr><th>Contract</th><th>Organization</th><th>Type</th><th>Reason</th></tr></thead><tbody>" +
       S.excluded.map(c => "<tr><td>" + esc(c.id) + "</td><td>" + esc(c.name) + "<div class='muted'>" + esc(c.parent) + "</div></td><td>" + esc(c.orgType) + "</td><td>" + esc(c.reason) + "</td></tr>").join("") +
       "</tbody></table></div></div>" +
-      "<h2>New York, before and after the four contracts</h2>" +
-      "<p class='lede'>Leaving out MVP Health Plan and Independent Health changes the New York average, because both organizations have tens of thousands of members there. County enrollment is the October 2026 file. Stars are the published 2027 overall ratings. Dollars are the illustrative bonus at $" + BENCH.toLocaleString() + " per member per month.</p>" +
-      nyReconcile() +
       "<h2>How a number is calculated</h2>" +
       methodology() +
-      "<h2>Sources</h2><ul class='src'>" + S.meta.sources.map(s => "<li><b>" + esc(s.title) + "</b> — " + esc(prettyDate(s.date)) + ". <a href='" + esc(s.url) + "'>" + esc(s.url) + "</a><div class='muted'>" + s.files.map(esc).join("; ") + "</div></li>").join("") +
+      "<h2>Sources</h2><ul class='src'>" + srcs.map(s => "<li><b>" + esc(s.title) + "</b> — " + esc(prettyDate(s.date)) + ". <a href='" + esc(s.url) + "'>" + esc(s.url) + "</a><div class='muted'>" + s.files.map(esc).join("; ") + "</div></li>").join("") +
+      "<li><b>Proposed rule.</b> CMS-4214-P2, Federal Register Doc. 2026-23960, published November 25, 2026. <a href='" + RULE_URL + "'>" + RULE_URL + "</a>. Citations on this site are to the proposed regulation text (42 CFR part 516) and preamble sections of that document.</li>" +
       "<li><b>Map outlines.</b> " + esc(S.meta.mapNote) + "</li></ul>" +
       "<h2>Limits</h2><ul>" +
-      "<li>2029 and 2030 figures are projections. They are not Star Ratings CMS has published.</li>" +
+      "<li>2029 and 2030 figures and Diamond Ratings are projections. They are not ratings CMS has published, and the 2030 changes and ADVaNCE MA are in a proposed rule, not a final one.</li>" +
+      "<li>CMS publishes measure scores and stars only at the contract level. Nothing here can show results by plan (PBP), product, or state; multi-state contracts carry one score into every state.</li>" +
       "<li>The reward-factor model matches the published 2027 overall for " + n.modelExact + " of " + n.modelPeers + " local contracts and is within half a star for " + n.modelWithinHalf + ". The rest differ by the categorical adjustment and other CMS adjustments. Overall FAC is the published category. It is not a star bump, and this tool does not invent one. The map and today’s bonus use the published overall, not the model.</li>" +
       "<li>Two local contracts, H3536 and H7389, have published measure stars and no county enrollment in cells larger than 10. They sit in the reward-factor peer group. An earlier extract left their measure rows blank. Including the published stars moves three modeled half-star ratings (H1609, H3443, and H8768). It does not change published overalls or the bonus dollars, which were checked parent by parent.</li>" +
-      "<li>Adding the four contracts also moves the reward-factor cutoffs. Published 2027 stars do not change. A few modeled 2027 or 2029 half-stars can, because the reward factor is relative to other contracts. Modeled 2030 ratings, which have no reward factor, did not move for the contracts that were already in the tally.</li>" +
-      "<li>Plan-county cells of 10 or fewer members, including zero, are published as *. This file has " + S.meta.suppressedCells.toLocaleString() + " such cells on rated contracts, mostly out-of-area residences. The map omits them. Where the October contract report publishes a total, it is at or above the published county sum, and that difference — not 10 times the cell count — is how many people the starred cells hold. H3536 and H7389 have neither a contract-report total nor a county cell above 10.</li>" +
-      "<li>Service-area counties marked employer-only are not treated as places the plan is sold to individual members. Enrollment still includes employer-group members, wherever they live.</li>" +
-      "<li>FIPS 12025 is read as Miami-Dade (12086) and FIPS 56081 as Teton County (56039), so a legacy code is not dropped or double-counted. Neither code appears in the October 2026 enrollment file; the alias is there for the service area and for older files.</li>" +
-      "<li>The national bonus is the sum of the parent-state rows. An earlier file’s national headline was $4 (today) and $2 (2030) below the sum of its own rows. This desk uses the sum. Draw-by-draw, the simulation matches that earlier file once the $2 constant is set aside; New York matches exactly, including the 5th and 95th percentiles.</li>" +
+      "<li>Adding the " + nAdded + " contracts also moves the reward-factor cutoffs. Published 2027 stars do not change. A few modeled 2027 or 2029 half-stars can, because the reward factor is relative to other contracts. Modeled 2030 ratings, which have no reward factor, did not move for the contracts that were already in the tally.</li>" +
+      "<li>Plan-county cells of 10 or fewer members, including zero, are published as *. This file has " + S.meta.suppressedCells.toLocaleString() + " such cells on rated contracts, mostly out-of-area residences. The map omits them. Where the October contract report publishes a total, it is at or above the published county sum, and that difference — not 10 times the cell count — is how many people the starred cells hold.</li>" +
+      "<li>Service-area counties marked employer-only are not treated as places the plan is sold to individual members. Star Ratings enrollment still includes employer-group members, wherever they live; the Diamond tab removes them from the model.</li>" +
+      "<li>FIPS 12025 is read as Miami-Dade (12086) and FIPS 56081 as Teton County (56039), so a legacy code is not dropped or double-counted.</li>" +
+      "<li>The national bonus is the sum of the parent-state rows. An earlier file’s national headline was $4 (today) and $2 (2030) below the sum of its own rows. This desk uses the sum. Before cohorts were added, the simulation reproduced that earlier file draw by draw (checked on a test state, including the 5th and 95th percentiles); the cohort split, exclusions, and opt-outs now change the results.</li>" +
       "<li>Bonus dollars use one benchmark everywhere. They are not the county benchmark CMS will actually pay, and they do not model double-bonus counties or the difference between the rebate and the quality bonus.</li>" +
       "</ul>";
     bindCsv(main);
   }
-  function nyReconcile() {
-    const before = nySlice(local.filter(c => S.meta.previouslyUnlistedLocal.indexOf(c.id) < 0));
-    const after = nySlice(local);
-    const row = (label, a, b) => "<tr><td>" + label + "</td><td class='r'>" + a + "</td><td class='r'>" + b + "</td></tr>";
-    return '<div class="card tw"><table><thead><tr><th>New York</th><th class="r">Without the four</th><th class="r">With the four</th></tr></thead><tbody>' +
-      row("Members in published county cells", num(before.mem), num(after.mem)) +
-      row("Contracts with members", before.n, after.n) +
-      row("Member-weighted 2027 stars", before.wavg.toFixed(3), after.wavg.toFixed(3)) +
-      row("Each plan once", before.un.toFixed(3), after.un.toFixed(3)) +
-      row("Share of members in 4-star plans", pct1(before.s4), pct1(after.s4)) +
-      row("Share of members in 4.5-star plans", pct1(before.s45), pct1(after.s45)) +
-      row("Illustrative bonus today", moneyFull(S.states.NY.d27 - bonusOf(fourIds())), moneyFull(S.states.NY.d27)) +
-      "</tbody></table><p class='muted'>The “without” bonus subtracts the parent-state dollars of MVP Health Care and Independent Health in New York from the corrected total. The published before-figure is $734.6 million; the state file that summed the same rows was $1 lower, because one rounded dollar landed differently. This desk’s row sum is $734,641,980 before and $771,088,740 after.</p></div>";
-  }
-  function fourIds() { return S.meta.previouslyUnlistedLocal; }
-  function bonusOf() {
-    let d = 0;
-    S.units.forEach(u => {
-      if (u.st === "NY" && (u.parent.indexOf("MVP Health Care") === 0 || u.parent.indexOf("Independent Health") === 0)) d += u.d27;
-    });
-    return d;
-  }
-  function nySlice(list) {
-    const rows = list.filter(c => (c.st.NY || 0) > 0 && c.ov27 != null);
-    const mem = rows.reduce((t, c) => t + c.st.NY, 0);
-    return {
-      n: rows.length, mem,
-      wavg: mem ? rows.reduce((t, c) => t + c.ov27 * c.st.NY, 0) / mem : null,
-      un: rows.length ? rows.reduce((t, c) => t + c.ov27, 0) / rows.length : null,
-      s4: mem ? rows.reduce((t, c) => t + (c.ov27 >= 4 ? c.st.NY : 0), 0) / mem : null,
-      s45: mem ? rows.reduce((t, c) => t + (c.ov27 >= 4.5 ? c.st.NY : 0), 0) / mem : null
-    };
-  }
+
   function methodology() {
     const th = S.meta.thresholds;
     return '<div class="card">' +
@@ -1344,9 +1662,10 @@
       "<p><b>2030 projection.</b> Fourteen measures, weights " + Object.entries(S.meta.weights.y30).map(([k, w]) => k + "×" + w).join(", ") + ". No reward factor. Hold harmless only at 4.5 or higher. MTM CMR is the missing 15th measure.</p>" +
       "<h3>Illustrative bonus</h3><div class='formula'>For each contract, points = 5 if overall ≥ 4, else 0.<br>Parent-state points = member-weighted average of those points, rounded to two decimals (a .xx5 rounds up).<br>Dollars = members × 12 × $" + BENCH.toLocaleString() + " × points / 100, rounded to the nearest dollar. An exact half dollar rounds to the even dollar.</div>" +
       "<p>Rebate share, which is not a dollar in this tool: 70% at 4.5 or higher, 65% at 3.5 or higher, 50% below.</p>" +
-      "<h3>ADVaNCE simulation</h3><p>Each draw picks 2 states from groups 1–5 and 1 from groups 6–7, using a fixed random generator so seed 2026 repeats. Inside the picked states, each of 14 measures is winsorized at a Tukey fence (3 × IQR) among eligible parent organizations, scaled from 0 to 100, flipped if lower is better, and averaged with the simulation weights. C14’s simulation weight is 1, not the Star Rating weight of 3. A Diamond score stretches the eligible overalls between the 1st and 99th percentiles onto 1.0–5.0.</p>" +
-      "<p>Within a state, three or more eligible organizations are spread from 0 to 5 points and from a 50% to a 70% rebate. Two organizations split or tie depending on how close their Diamonds are. One organization gets 5 points if it is at or above the national eligible average, otherwise 0. An organization is not Diamond-scored when it has fewer than 500 members in the state or fewer than 6 of the 12 non-improvement measures; it then gets +3.5 points and a 65% rebate. The national total starts from the 2030 Star Rating bonus and replaces it, in the picked states only, with the ADVaNCE payment.</p>" +
-      "<p>The generator is: start from the seed; repeatedly add a fixed constant, mix the bits, and emit a fraction between 0 and 1. Ten thousand draws with seed 2026 are what the page shows. The About text of an earlier workbook said 5,000 draws; the numbers that workbook published match 10,000 draws at seed 2026, which is what this page reproduces.</p>" +
+      "<h3>ADVaNCE eligibility and cohorts</h3><p>Every local rated contract is classified from CMS’s December 2026 plan-level enrollment and SNP Comprehensive Report. Employer group waiver plans (EGHP flag, plan IDs 800 and up), I-SNPs, MSAs, and regional PPOs are ineligible (proposed § 516.100(b)(2)). HMO, local PPO, PFFS, and C-SNP plans form the General Enrollment cohort; D-SNPs form the D-SNP cohort (§ 516.5 “Cohort”). A contract that is employer-only drops out entirely, because participation covers the eligible plans offered under a contract (§ 516.100(a)). A contract with employer plans and no individual plans in the CY2027 landscape is treated as employer-only. In mixed contracts, each contract-state’s October county members are split by that contract-state’s December plan-level shares; ineligible members keep the 2030 Star Ratings bonus. D-SNP pieces of mixed contracts would become new D-SNP-only contracts (§ 516.150(b)(2)); both pieces carry the parent contract’s published measure scores. Measure scores are pooled per parent, cohort, and state with enrollment weights, as the preamble describes for scoring.</p>" +
+      "<h3>ADVaNCE simulation</h3><p>Each draw picks 2 states from groups 1–5 and 1 from groups 6–7, using a fixed random generator so seed 2026 repeats. Inside the picked states and separately for each cohort, each of 14 measures is winsorized at a Tukey fence (3 × IQR) among scored parent organizations, scaled from 0 to 100, flipped if lower is better, and averaged with the simulation weights. C14’s simulation weight is 1, not the Star Rating weight of 3. A Diamond score stretches the cohort’s scored overalls between the 1st and 99th percentiles onto 1.0–5.0.</p>" +
+      "<p>Within a state and cohort, three or more scored organizations are spread from 0 to 5 points and from a 50% to a 70% rebate. Two organizations split or tie depending on how close their Diamonds are. One organization gets 5 points if it is at or above the cohort’s enrollment-weighted average across the picked states, otherwise 0. An organization is not Diamond-scored when it has fewer than 500 members in the state and cohort (low enrollment, § 516.5) or fewer than 6 of the 12 non-improvement measures; it then gets +3.5 points and a 65% rebate. If a state’s Medicaid agency opts its D-SNPs out (§ 516.100(c)), those D-SNPs keep the 2030 Star Ratings bonus. The national total starts from the 2030 Star Rating bonus and replaces it, in the picked states only, with the ADVaNCE payment for eligible members.</p>" +
+      "<p>The generator is: start from the seed; repeatedly add a fixed constant, mix the bits, and emit a fraction between 0 and 1. Ten thousand draws with seed 2026 are what the page shows by default.</p>" +
       "<h3>Opportunity and rankings</h3><p>A measure’s opportunity is (5 − the star position of the member-weighted median) + the width, in stars, of the 10th-to-90th percentile of members. Both use that measure’s own cut points, so a rate halfway between the 3-star and 4-star cuts counts as 3.5 stars. States are ranked when at least 3 contracts are rated; counties when at least 3 are rated, or 2 if a state is selected. County plan lists show contracts with 500 or more members in the county. Smaller contracts stay in the download.</p>" +
       "</div>";
   }
@@ -1369,20 +1688,25 @@
       }
       return "#/contract" + (state.contract ? "/" + state.contract : "") + (q.toString() ? "?" + q.toString() : "");
     }
-    if (state.view === "compare") {
-      if (state.compareKind === "parents" && state.compareParents.length) q.set("parents", state.compareParents.join("|"));
-      else if (state.compareIds.length) q.set("ids", state.compareIds.join(","));
-      return "#/compare" + (q.toString() ? "?" + q.toString() : "");
-    }
-    if (state.view === "rule") {
+    if (state.view === "stars") {
       if (state.ruleState) q.set("state", state.ruleState);
-      if (state.ruleMetric !== "p30") q.set("metric", state.ruleMetric);
-      return "#/rule" + (q.toString() ? "?" + q.toString() : "");
+      if (state.starsMetric !== "p30") q.set("metric", state.starsMetric);
+      return "#/stars" + (q.toString() ? "?" + q.toString() : "");
+    }
+    if (state.view === "diamond") {
+      if (state.ruleState) q.set("state", state.ruleState);
+      if (state.diaMetric !== "adv") q.set("metric", state.diaMetric);
+      if (state.diaParent) q.set("parent", state.diaParent);
+      if (state.optOut.length) q.set("optout", state.optOut.join(","));
+      return "#/diamond" + (q.toString() ? "?" + q.toString() : "");
     }
     if (state.view === "directory") {
       if (state.dirQ) q.set("q", state.dirQ);
       if (state.dirScope !== "all") q.set("scope", state.dirScope);
       if (state.dirState) q.set("state", state.dirState);
+      if (state.dirClass) q.set("diamond", state.dirClass);
+      if (state.dirSel.length) q.set("sel", state.dirSel.join(","));
+      if (state.dirCompare && state.dirSel.length >= 2) q.set("compare", state.compareKind === "parents" ? "parents" : "contracts");
       return "#/directory" + (q.toString() ? "?" + q.toString() : "");
     }
     return "#/about";
@@ -1392,8 +1716,20 @@
     const bits = raw.split("?");
     const path = bits[0].split("/").filter(Boolean);
     const q = new URLSearchParams(bits[1] || "");
-    const view = path[0] || "atlas";
-    state.view = ["atlas", "directory", "contract", "compare", "rule", "about"].indexOf(view) >= 0 ? view : "atlas";
+    let view = path[0] || "atlas";
+    if (view === "rule") view = "diamond";
+    if (view === "compare") {
+      view = "directory";
+      const ids = (q.get("ids") || "").split(",").map(s => s.trim()).filter(id => byId[id]);
+      const pars = (q.get("parents") || "").split("|").filter(Boolean);
+      pars.forEach(p => { const top = contracts.filter(c => c.parent === p).sort((a, b) => (b.mem || 0) - (a.mem || 0))[0]; if (top) ids.push(top.id); });
+      state.dirSel = [...new Set(ids)].slice(0, 6);
+      state.dirCompare = state.dirSel.length >= 2;
+      state.compareKind = pars.length ? "parents" : "contracts";
+      state.view = "directory";
+      return;
+    }
+    state.view = ["atlas", "directory", "contract", "stars", "diamond", "about"].indexOf(view) >= 0 ? view : "atlas";
     if (state.view === "atlas") {
       state.focus = q.get("state") || "";
       state.county = q.get("county") || "";
@@ -1405,37 +1741,43 @@
       state.contract = path[1] && byId[path[1]] ? path[1] : "";
       if (q.get("measure")) state.openMeasure = q.get("measure");
       if (q.get("set")) state.set = q.get("set");
-    } else if (state.view === "compare") {
-      if (q.get("parents")) {
-        state.compareKind = "parents";
-        state.compareParents = q.get("parents").split("|").filter(Boolean).slice(0, 5);
-      }
-      if (q.get("ids")) {
-        state.compareKind = "contracts";
-        state.compareIds = q.get("ids").split(",").map(s => s.trim()).filter(id => byId[id]).slice(0, 5);
-      }
-    } else if (state.view === "rule") {
+    } else if (state.view === "stars" || state.view === "diamond") {
       const st = (q.get("state") || path[1] || "").toUpperCase();
-      if (S.states[st]) state.ruleState = st;
-      if (RULE_METRICS[q.get("metric")]) state.ruleMetric = q.get("metric");
+      state.ruleState = S.states[st] ? st : "";
+      if (state.view === "stars" && STARS_METRICS[q.get("metric")]) state.starsMetric = q.get("metric");
+      if (state.view === "diamond") {
+        if (DIA_METRICS[q.get("metric")]) state.diaMetric = q.get("metric");
+        state.diaParent = q.get("parent") || "";
+        const oo = (q.get("optout") || "").split(",").map(s => s.trim().toUpperCase()).filter(s => ELIG_STATES.indexOf(s) >= 0).sort();
+        if (JSON.stringify(oo) !== JSON.stringify(state.optOut)) { state.optOut = oo; state.simRun = null; state._needRun = oo.length > 0; }
+      }
     } else if (state.view === "directory") {
       state.dirQ = q.get("q") || "";
       state.dirScope = q.get("scope") || "all";
       state.dirState = q.get("state") || "";
+      state.dirClass = q.get("diamond") || "";
+      state.dirSel = (q.get("sel") || "").split(",").map(s => s.trim()).filter(id => byId[id]).slice(0, 6);
+      const cm = q.get("compare");
+      state.dirCompare = !!cm && state.dirSel.length >= 2;
+      if (cm) state.compareKind = cm === "parents" ? "parents" : "contracts";
     }
   }
   let lastPlace = "";
   function render(push) {
     csvN = 0;
     tip.hidden = true;
-    document.querySelectorAll(".tabs a").forEach(a => a.classList.toggle("on", a.dataset.view === state.view));
-    const titles = { atlas: "Atlas", directory: "Directory", contract: state.contract || "Contract", compare: "Compare", rule: "2030 rule", about: "About" };
+    document.querySelectorAll(".tabs a").forEach(a => {
+      const on = a.dataset.view === state.view;
+      a.classList.toggle("on", on);
+      if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    });
+    const titles = { atlas: "Atlas", directory: "Directory", contract: state.contract || "Contract", stars: "Proposed Star Ratings", diamond: "Diamond Ratings", about: "About" };
     document.title = titles[state.view] + " — Stars Desk";
     if (state.view === "atlas") renderAtlas();
     else if (state.view === "directory") renderDirectory();
     else if (state.view === "contract") renderContract();
-    else if (state.view === "compare") renderCompare();
-    else if (state.view === "rule") renderRule();
+    else if (state.view === "stars") renderStars();
+    else if (state.view === "diamond") renderDiamond();
     else renderAbout();
     const url = buildHash();
     if (location.hash !== url) {
@@ -1447,13 +1789,14 @@
       state.view = "contract";
       render(true);
     }));
-    const place = state.view + "|" + state.contract + "|" + state.focus + "|" + state.county + "|" + state.ruleState;
+    const place = state.view + "|" + state.contract + "|" + state.focus + "|" + state.county;
     if (place !== lastPlace) {
       const drill = state.view === "atlas" && state.county ? document.getElementById("cdrill") : null;
       if (drill) drill.scrollIntoView({ block: "start" });
       else window.scrollTo(0, 0);
       lastPlace = place;
     }
+    if (state._needRun && state.view === "diamond") { state._needRun = false; runSim(false); }
   }
 
   const qInput = document.getElementById("q");

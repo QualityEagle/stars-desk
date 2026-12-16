@@ -4,38 +4,49 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stars Desk — Medicare Advantage Star Ratings</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231e3a5f'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' fill='white' font-family='sans-serif'%3ES%3C/text%3E%3C/svg%3E">
+<meta name="description" content="Medicare Advantage Star Ratings explorer built from public CMS files: national atlas, contract directory, proposed 2030 Star Ratings, and ADVaNCE MA Diamond Ratings simulation.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b2545'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' fill='white' font-family='sans-serif'%3ES%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="assets/app.css">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="top">
-  <a class="brand" href="#/atlas">
-    <span class="brand-mark">Stars Desk</span>
-    <span class="brand-sub">Medicare Advantage Star Ratings</span>
-  </a>
-  <div class="finder">
-    <label class="finder-label" for="q">Search</label>
-    <input id="q" type="search" autocomplete="off" placeholder="Contract ID, plan name, or parent" aria-label="Search by contract ID, plan name, or parent organization" role="combobox" aria-expanded="false" aria-controls="qlist">
-    <ul id="qlist" class="qlist" role="listbox" hidden></ul>
+  <div class="wrap top-in">
+    <a class="brand" href="#/atlas">
+      <span class="brand-mark"><span class="brand-glyph" aria-hidden="true">★</span>Stars Desk</span>
+      <span class="brand-sub">Medicare Advantage Star Ratings · public CMS data</span>
+    </a>
+    <div class="finder">
+      <label class="finder-label" for="q">Search</label>
+      <input id="q" type="search" autocomplete="off" placeholder="Search contract ID, plan name, or parent  ( / )" aria-label="Search by contract ID, plan name, or parent organization" role="combobox" aria-expanded="false" aria-controls="qlist">
+      <ul id="qlist" class="qlist" role="listbox" hidden></ul>
+    </div>
+    <button type="button" id="copylink" class="ghost">Copy link</button>
   </div>
-  <button type="button" id="copylink" class="ghost">Copy link</button>
+  <nav class="tabs" aria-label="Views">
+    <div class="wrap tabs-in">
+      <a href="#/atlas" data-view="atlas">Atlas</a>
+      <a href="#/directory" data-view="directory">Directory</a>
+      <a href="#/contract" data-view="contract">Contract</a>
+      <a href="#/stars" data-view="stars">Proposed Star Ratings</a>
+      <a href="#/diamond" data-view="diamond">Diamond Ratings</a>
+      <a href="#/about" data-view="about">About</a>
+    </div>
+  </nav>
 </header>
-<nav class="tabs" aria-label="Views">
-  <a href="#/atlas" data-view="atlas">Atlas</a>
-  <a href="#/directory" data-view="directory">Directory</a>
-  <a href="#/contract" data-view="contract">Contract</a>
-  <a href="#/compare" data-view="compare">Compare</a>
-  <a href="#/rule" data-view="rule">2030 rule</a>
-  <a href="#/about" data-view="about">About</a>
-</nav>
-<main id="main"></main>
+<main id="main" class="wrap"></main>
 <footer class="foot">
-  <p>Public CMS files only. 2029 outlook and 2030 proposed-rule figures are projections, not official Star Ratings. County enrollment is the October 2026 report; cells of 10 or fewer members are suppressed.</p>
+  <div class="wrap">
+    <p>Public CMS files only; no plan, employer, or member data. 2029 and 2030 Star Ratings and ADVaNCE MA Diamond figures are projections under a proposed rule (CMS-4214-P2), not official ratings. County enrollment is the October 2026 report; Diamond eligibility and cohorts use December 2026 plan-level enrollment, the December 2026 SNP Comprehensive Report, and the CY2027 landscape. Cells of 10 or fewer members are suppressed. See <a href="#/about">About</a> for sources and limits.</p>
+  </div>
 </footer>
 <script src="assets/sim.js"></script>
 <script src="data/geo.js"></script>
 <script src="data/site.js"></script>
+<script src="data/diamond.js"></script>
 <script src="assets/app.js"></script>
 </body>
 </html>

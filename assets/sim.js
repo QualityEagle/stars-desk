@@ -12,6 +12,8 @@
  *   scored = 1 when the parent-cohort-state is Diamond-scored; 0 (low enrollment
  *   or too few measures) receives a fixed +3.5 points and a 65% rebate.
  *   cohort = 0 General Enrollment, 1 D-SNP.
+ * [12] = average Overall Score (0–100, proposed § 516.215(d)(2)(iii)) across the unit's
+ * draws, averaged the same way as the Diamond score in [10]; null when not scored.
  * Each unit result also carries [11] = [[points, rebate %, draws], ...], the joint
  * distribution used for the rebate-dollar estimate (bid held fixed, so it is not linear).
  * Members outside the model (EGWP, I-SNP, MSA, regional PPO, and D-SNPs in a state
@@ -43,7 +45,7 @@ function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
     const x = (b.length - 1) * p, lo = Math.floor(x), hi = Math.ceil(x);
     return b[lo] + (b[hi] - b[lo]) * (x - lo);
   };
-  const acc = U.map(() => ({ pts: [], usd: [], reb: [], dia: 0, rmin: 1e9, rmax: 0, pr: new Map() }));
+  const acc = U.map(() => ({ pts: [], usd: [], reb: [], dia: 0, rmin: 1e9, rmax: 0, pr: new Map(), ov: 0 }));
   const stAcc = {};
   const NP = SD.parents.length;
   const parentMem = new Float64Array(NP);
@@ -84,6 +86,7 @@ function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
     const cx = X.map(i => coh(i));
     const R = Array.from({ length: n }, () => new Float64Array(NM).fill(NaN));
     const dia = new Float64Array(n).fill(NaN);
+    const ovs = new Float64Array(n).fill(NaN);
     const ok = new Array(n).fill(false);
     const avgC = [NaN, NaN];
     for (let c = 0; c < 2; c++) {
@@ -111,6 +114,7 @@ function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
         let sw = 0, sx = 0;
         for (let j = 0; j < NM; j++) if (!isNaN(R[k][j])) { sw += W[j]; sx += W[j] * R[k][j]; }
         ov[k] = sw > 0 ? sx / sw : NaN;
+        ovs[k] = ov[k];
         ok[k] = el[k] && !isNaN(ov[k]);
       });
       const okv = K.filter(k => ok[k]).map(k => ov[k]);
@@ -169,7 +173,7 @@ function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
       a.pts.push(pts[k]); a.usd.push(usd); a.reb.push(reb[k]);
       const pk = pts[k].toFixed(1) + "|" + reb[k];
       a.pr.set(pk, (a.pr.get(pk) || 0) + 1);
-      if (!isNaN(dia[k]) && ok[k]) a.dia += dia[k];
+      if (!isNaN(dia[k]) && ok[k]) { a.dia += dia[k]; a.ov += ovs[k]; }
       if (!isNaN(rank[k])) { a.rmin = Math.min(a.rmin, rank[k]); a.rmax = Math.max(a.rmax, rank[k]); }
       stDraw[u[1]] += usd;
       pd.set(u[0], (pd.get(u[0]) || 0) + usd - u[5]);
@@ -214,7 +218,8 @@ function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
       a.rmax ? a.rmin : null,
       a.rmax || null,
       U[i][3] ? r0(a.dia / m, 2) : null,
-      [...a.pr].map(([k, n]) => { const [p, r] = k.split("|"); return [+p, +r, n]; })
+      [...a.pr].map(([k, n]) => { const [p, r] = k.split("|"); return [+p, +r, n]; }),
+      U[i][3] ? r0(a.ov / m, 2) : null
     ];
   });
   Object.entries(stAcc).forEach(([st, a]) => {

@@ -162,7 +162,7 @@ label.inline { font-size: 12px; color: var(--muted); font-weight: 500; display: 
 /* tables */
 table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
-thead th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; background: #f8fafc; position: sticky; top: 0; z-index: 1; border-bottom: 1px solid var(--line2); }
+thead th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; background: #f8fafc; position: sticky; top: 0; z-index: 2; border-bottom: 1px solid var(--line2); box-shadow: inset 0 -1px 0 var(--line2); }
 th.sortable { cursor: pointer; }
 th.sortable:hover { color: var(--navy); }
 td.r, th.r { text-align: right; }
@@ -172,7 +172,7 @@ tr.click { cursor: pointer; }
 tr.click:hover, tr.sel { background: #eef4fb; }
 tr.avg td { color: var(--muted); font-style: italic; }
 tr.sec td { background: #f8fafc; font-weight: 600; }
-.tw { overflow: auto; }
+.tw { overflow: auto; max-height: 70vh; }
 .card.flush .tw, .card.tw.flush { border-radius: var(--radius); }
 table.sub { font-size: 12.5px; background: #fff; border: 1px solid var(--line); border-radius: 8px; }
 table.sub thead th { position: static; }
@@ -267,6 +267,7 @@ details.grp summary { cursor: pointer; font-weight: 600; }
   a { color: #000; text-decoration: none; }
   .map { break-inside: avoid; }
   thead th { position: static; }
+  .tw { max-height: none; overflow: visible; }
 }
 
 /* Prominent state picker for parent-organization comparisons */

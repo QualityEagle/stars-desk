@@ -139,7 +139,10 @@ for c in loc:
             for b, v in xs.items():
                 if v: rest[key][b] += x * v / t
 
-parents = list(sd['parents'])
+# Drop parent names that no longer own any unit or rest row (for example an organization folded
+# into another after a completed affiliation; see tools/apply_affiliations.py).
+_used = {k[0] for k in pieces} | {k[0] for k in rest} | {u['parent'].strip() for u in S['units']}
+parents = [p for p in sd['parents'] if p.strip() in _used]
 pidx = {p.strip(): i for i, p in enumerate(parents)}
 units, umeta = [], []
 for (par, st, coh), plist in sorted(pieces.items()):

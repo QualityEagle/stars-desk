@@ -7,6 +7,7 @@ Tabs: Atlas, Directory (tick up to six contracts and choose "Compare selected"),
 ## Rebuilding the Diamond data
 
 ```
+python3 tools/apply_affiliations.py                 # groups affiliated organizations (Independent Health -> MVP Health Care)
 DATA=/path/to/cms python3 tools/build_diamond.py   # writes data/diamond_base.json (not committed)
 node tools/run_published.js                         # writes data/diamond.js (10,000 draws, seed 2026)
 DATA=/path/to/cms python3 tools/build_rates.py      # writes data/rates.js (contract-state county benchmarks)

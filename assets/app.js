@@ -226,6 +226,7 @@
   const BUCKET = { G: "HMO / local PPO / PFFS", C: "C-SNP", D: "D-SNP", E: "Employer (EGWP)", I: "I-SNP", M: "MSA", R: "Regional PPO", O: "Other" };
   const RULE_CITE = "CMS-4214-P2, FR Doc. 2026-23960";
   const RULE_URL = "https://www.federalregister.gov/d/2026-23960";
+  const AFFIL_URL = "https://www.mvphealthcare.com/news-center/mvp-health-care-completes-affiliation-with-independent-health";
   const EDGES = [3, 3.5, 3.75, 4, 4.25, 4.5];
   const STAR_LABS = ["3.00 or less", "3.01–3.50", "3.51–3.75", "3.76–4.00", "4.01–4.25", "4.26–4.50", "Above 4.50"];
   const LENS = {
@@ -1420,7 +1421,8 @@
     ["Suppressed cells", "CMS blanks enrollment cells of 10 or fewer members, so small plans and counties are undercounted."],
     ["Enrollment timing", "Cohort shares come from December 2026 plan-level enrollment, applied to October 2026 county members. 2029 plan offerings are unknown. A contract with employer plans but no individual plans in the CY2027 landscape is treated as employer-only."],
     ["Local MA only", "Regional PPOs are ineligible by rule. The four rated PFFS contracts and Section 1876 cost plans stay out of the dollar totals, as elsewhere on this site."],
-    ["Proposed, not final", "<a href='" + RULE_URL + "'>" + RULE_CITE + "</a> is a proposed rule published November 25, 2026. Eligibility, cohorts, scoring, and payment can all change in the final rule."]
+    ["Proposed, not final", "<a href='" + RULE_URL + "'>" + RULE_CITE + "</a> is a proposed rule published November 25, 2026. Eligibility, cohorts, scoring, and payment can all change in the final rule."],
+    ["Parent organizations", "CMS’s 2026 files list Independent Health separately. Stars Desk groups its contracts under MVP Health Care, following their completed December 8, 2026 affiliation (<a href='" + AFFIL_URL + "'>MVP announcement</a>). Later CMS files may list them differently."]
   ];
 
   function measureSetTable() {
@@ -1891,6 +1893,7 @@
       '<div class="card"><div class="mh"><h3 style="margin:0">' + n.excluded + " contracts outside the rated set</h3>" + csvBtn(downloadName("excluded"), excludedCsv) + "</div><div class='tw' style='max-height:360px'><table><thead><tr><th>Contract</th><th>Organization</th><th>Type</th><th>Reason</th></tr></thead><tbody>" +
       S.excluded.map(c => "<tr><td>" + esc(c.id) + "</td><td>" + esc(c.name) + "<div class='muted'>" + esc(c.parent) + "</div></td><td>" + esc(c.orgType) + "</td><td>" + esc(c.reason) + "</td></tr>").join("") +
       "</tbody></table></div></div>" +
+      "<h2>Parent organizations</h2><div class='card'><p>CMS’s 2026 files list Independent Health separately, as “Independent Health Association, Inc.” Stars Desk groups its contracts under MVP Health Care (“MVP Health Care, Inc.”), following their completed December 8, 2026 affiliation (<a href='" + AFFIL_URL + "'>MVP Health Care announcement</a>). Each contract keeps its own CMS contract ID, contract name, and legal entity name, so searching “Independent Health” or its contract numbers still finds it. In Diamond Ratings, the grouped contracts pool with MVP’s contracts within each state and cohort.</p></div>" +
       "<h2>How a number is calculated</h2>" +
       methodology() +
       "<h2>Glossary</h2>" + glossaryAll() + "<h2>Sources</h2><ul class='src'>" + srcs.map(s => "<li><b>" + esc(s.title) + "</b> — " + esc(prettyDate(s.date)) + ". <a href='" + esc(s.url) + "'>" + esc(s.url) + "</a><div class='muted'>" + s.files.map(esc).join("; ") + "</div></li>").join("") +

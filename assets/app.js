@@ -1729,6 +1729,7 @@
       "<div class='kicker'>Diamond Ratings · Illustrative CY2032 ADVaNCE MA scenario (12 simulated states)</div>" +
       "<h1>Illustrative CY2032 Diamond scenario shifts benchmark bonus adjustments by about " + (mean >= p30 ? "+" : "−") + money(Math.abs(mean - p30)) + "/yr vs. proposed 2030 Star Ratings</h1>" +
       "<p class='lede'>Under <a href='" + RULE_URL + "'>" + RULE_CITE + "</a> (proposed 42 CFR part 516), ADVaNCE MA" + fn("advance") + " participation and double-bonus elimination begin in <b>CY 2029</b>, transitional QBP payments continue in <b>CY 2029–2031</b>, first Diamond Ratings display in <b>CY 2031</b> (MY 2029), and first Diamond-based payments begin in <b>CY 2032</b> (§ 516.200(b)–(c)). In 12 simulated states" + fn("picked") + " (CMS has not announced the states), each parent organization is scored within its state and cohort" + fn("cohort") + " (General Enrollment or D-SNP" + fn("snp") + ") and paid on relative Diamond score distance from the state-cohort min/max (3+ orgs). EGWP" + fn("egwp") + ", I-SNP, MSA, and regional PPO" + fn("types") + " plans remain on Star Ratings (§ 516.100(b)(2)).</p>" +
+      limitsPanel("Methodology limits & disclosures", LIMITS_DIAMOND) +
       '<div class="card mt pickcard"><div class="kicker">Scenario · Build a 12-state set</div><h3>' + (scenario ? "Your 12 states: national bonus " + money(scenario.nat.mean) + " (" + fmtChg(chg(scenario.nat.mean, today)) + " vs today)" : "Choose 2 from each of groups 1–5 and 1 from each of groups 6–7") + "</h3>" + groups +
       '<div class="mt-s"><button type="button" class="ghost" id="prand">Random eligible draw</button> <button type="button" class="ghost" id="pclr">Clear</button> <span class="muted small">' + (scenario ? "The scenario column and parent table show this one draw." : (12 - state.pick.length) + " more to pick") + "</span></div></div>" +
       '<div class="sect"><div class="kicker">By state</div><h2>Picked versus not picked, state by state</h2></div>' +
@@ -1742,7 +1743,6 @@
       }).join("") + "</tbody></table></div></div></div>" +
       diaParentSection(scenario) +
       '<div class="sect" id="dnational"><div class="kicker">National impacts</div><h2>National Diamond Ratings picture, eligibility, and rebate estimate</h2></div>' +
-      limitsPanel("Methodology limits &amp; disclosures", LIMITS_DIAMOND) +
       '<div class="kpis">' +
       kpi("Benchmark bonus today" + fn("qbp"), moneyFull(today), "2027 Star Ratings · CY2027 county rates" + fn("illus")) +
       kpi("Proposed 2030 Star Ratings counterfactual", moneyFull(p30), "<span class='neg'>" + fmtChg(chg(p30, today)) + "</span> vs today · no ADVaNCE") +

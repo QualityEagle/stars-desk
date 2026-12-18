@@ -210,6 +210,4 @@ print('units', len(units), 'G', sum(1 for m in umeta if m['cohort'] == 'G'), 'D'
 print('members', dict(natsum), 'sum', sum(natsum.values()), 'site', sum(u['mem'] for u in S['units']))
 print('classes', dict(clsCount), 'unknown snp plans', unknown_snp)
 print('base30 check', sum(base30P), sd['base30'], 'rest30', sum(rest30.values()))
-for cid in ['H5042', 'H3335', 'H7524', 'H3351', 'H3388']:
-    print(cid, contracts.get(cid))
 print('notIn27 local', [c for c in loc if not contracts[c['id']]['in27']].__len__(), [ (c['id'],contracts[c['id']]['cls'],contracts[c['id']]['egwp27']) for c in loc if not contracts[c['id']]['in27']])

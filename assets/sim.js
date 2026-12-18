@@ -1,238 +1,578 @@
 /**
- * ADVaNCE MA simulation (cohort-aware).
+ * ADVaNCE MA Diamond Ratings Monte Carlo Engine
+ * Clean-room implementation from proposed 42 CFR Part 516 (CMS-4214-P2, FR Doc. 2026-23960).
  *
- * Draws 12 states the way the CY2028 proposed rule describes (2 from each of
- * groups 1–5, 1 from each of groups 6–7; proposed § 516.100(e)(1)), then, within
- * the drawn states and separately for each cohort (General Enrollment and D-SNP;
- * § 516.5 "Cohort", preamble section VIII.F.3.a), trims outliers, rescales 2027
- * measure rates, assigns Diamond scores, and pays a within-state, within-cohort bonus.
- * The random generator is fixed so a seed repeats a draw sequence exactly.
- *
- * Unit row: [parentIndex, state, members, scored, bonusToday, bonus2030, values, cohort]
- *   scored = 1 when the parent-cohort-state is Diamond-scored; 0 (low enrollment
- *   or too few measures) receives a fixed +3.5 points and a 65% rebate.
- *   cohort = 0 General Enrollment, 1 D-SNP.
- * [12] = average Overall Score (0–100, proposed § 516.215(d)(2)(iii)) across the unit's
- * draws, averaged the same way as the Diamond score in [10]; null when not scored.
- * Each unit result also carries [11] = [[points, rebate %, draws], ...], the joint
- * distribution used for the rebate-dollar estimate (bid held fixed, so it is not linear).
- * Members outside the model (EGWP, I-SNP, MSA, regional PPO, and D-SNPs in a state
- * that opted out) keep their 2030 Star Rating bonus. SD.base30 and SD.base30P
- * already include them, and SD.rest30[state] carries their dollars for state totals.
- *
- * opts.optOut: array of state abbreviations whose Medicaid agency opts all
- * D-SNPs out of the model (proposed § 516.100(c)).
+ * Key regulatory provisions implemented:
+ *   - § 516.100(e)(1): Stratified selection of 12 states across 7 CMS PCA strata (2 from Groups 1-5, 1 from Groups 6-7)
+ *   - § 516.100(c):    State Medicaid Director D-SNP opt-out
+ *   - § 516.215(d):    Tukey 3xIQR winsorization, 0-100 min-max rescaling, lower-is-better flip,
+ *                      weighted Overall Score rounded to 2 decimal places (§ 516.215(d)(2)(iii)(C))
+ *   - § 516.220(b):    1st/99th percentile linear mapping to [1.0, 5.0] Diamonds in integer tenths (10..50)
+ *   - § 516.230(b)-(c): 1-org, 2-org (exact integer-tenths <= 2 check for 0.2-Diamond rule), 3+-org relative
+ *                      distance formulas, and +3.5 pts / 65% rebate for low-enrollment/unrated/insufficient units
+ *   - § 516.600(j)(2): County-capped CY2027 benchmark bonus curves without double-bonus
  */
-function SIMULATE(SD, N, seed, progress, fixedSel, opts) {
-  const W = SD.weights, LOW = SD.low, NM = W.length, BM = SD.bench * 12 / 100;
-  const U = SD.units, NU = U.length;
-  const optOut = new Set((opts && opts.optOut) || []);
-  const REST = SD.rest30 || {};
-  let s = seed >>> 0;
-  const rnd = () => {
-    s = (s + 0x6D2B79F5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  const coh = i => U[i][7] || 0;
-  const byState = {};
-  U.forEach((u, i) => { (byState[u[1]] = byState[u[1]] || []).push(i); });
-  const pct = (a, p) => {
-    if (!a.length) return NaN;
-    const b = Float64Array.from(a).sort();
-    const x = (b.length - 1) * p, lo = Math.floor(x), hi = Math.ceil(x);
-    return b[lo] + (b[hi] - b[lo]) * (x - lo);
-  };
-  const acc = U.map(() => ({ pts: [], usd: [], reb: [], dia: 0, rmin: 1e9, rmax: 0, pr: new Map(), ov: 0 }));
-  const stAcc = {};
-  const NP = SD.parents.length;
-  const parentMem = new Float64Array(NP);
-  U.forEach(u => { parentMem[u[0]] += u[2]; });
-  const base30P = new Float64Array(NP);
-  if (SD.base30P) SD.base30P.forEach((v, p) => { base30P[p] = v || 0; });
-  else U.forEach(u => { base30P[u[0]] += u[5]; });
-  const bigP = [];
-  parentMem.forEach((m, i) => { if (m >= 20000) bigP.push(i); });
-  const bigIdx = new Int32Array(NP).fill(-1);
-  bigP.forEach((p, k) => { bigIdx[p] = k; });
-  const pDraws = bigP.map(() => new Float64Array(N));
-  const pSum = new Float64Array(NP);
-  const nat = new Float64Array(N);
+function buildAdvanceEngine(root) {
+  "use strict";
 
-  for (let d = 0; d < N; d++) {
-    const sel = [];
-    if (fixedSel) sel.push(...fixedSel);
-    else {
-      for (const [g, sts, k] of SD.groups) {
-        const a = sts.slice();
-        for (let i = 0; i < k; i++) {
-          const j = i + Math.floor(rnd() * (a.length - i));
-          [a[i], a[j]] = [a[j], a[i]];
-          sel.push(a[i]);
-        }
+  const STRATA_DRAWS = [2, 2, 2, 2, 2, 1, 1];
+  const LOW_ENROLL_PTS = 3.5;
+  const LOW_ENROLL_REB = 65.0;
+
+  /** Deterministic PRNG (SplitMix32) for reproducible 12-state draws. */
+  function createPrng(seedValue) {
+    let state = (seedValue >>> 0) || 1;
+    return function nextFloat() {
+      state = (state + 0x9e3779b9) >>> 0;
+      let z = state;
+      z = Math.imul(z ^ (z >>> 16), 0x85ebca6b);
+      z = Math.imul(z ^ (z >>> 13), 0xc2b2ae35);
+      return ((z ^ (z >>> 16)) >>> 0) / 4294967296;
+    };
+  }
+
+  /** Linearly interpolated quantile on a sorted numeric array. */
+  function quantileSorted(sorted, q) {
+    const n = sorted.length;
+    if (!n) return NaN;
+    if (n === 1) return sorted[0];
+    const idx = (n - 1) * q;
+    const lo = Math.floor(idx);
+    const hi = Math.min(n - 1, lo + 1);
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+  }
+
+  function quantile(values, q) {
+    if (!values.length) return NaN;
+    return quantileSorted(values.slice().sort((a, b) => a - b), q);
+  }
+
+  /** Evaluate an 11-point county-capped annual bonus dollar curve (p = 0.0, 0.5, ..., 5.0). */
+  function evalCurve(curve, pts) {
+    if (!curve || !curve.length) return 0;
+    const clamped = Math.max(0, Math.min(5, pts));
+    const pos = clamped * 2;
+    const lo = Math.floor(pos);
+    const hi = Math.min(curve.length - 1, lo + 1);
+    if (lo === hi) return curve[lo];
+    return curve[lo] + (curve[hi] - curve[lo]) * (pos - lo);
+  }
+
+  /** Normalize group entries from either [id, states[], drawCount] or states[]. */
+  function normalizeGroups(groups) {
+    return groups.map((entry, idx) => {
+      if (Array.isArray(entry) && entry.length >= 2 && Array.isArray(entry[1])) {
+        return { states: entry[1], draw: entry[2] || STRATA_DRAWS[idx] || 1 };
       }
-    }
-    const stDraw = {};
-    sel.forEach(st => { stDraw[st] = REST[st] || 0; });
-    const X = [];
-    sel.forEach(st => (byState[st] || []).forEach(i => {
-      if (coh(i) === 1 && optOut.has(st)) stDraw[st] += U[i][5];
-      else X.push(i);
-    }));
-    const n = X.length;
-    const el = X.map(i => U[i][3] === 1);
-    const cx = X.map(i => coh(i));
-    const R = Array.from({ length: n }, () => new Float64Array(NM).fill(NaN));
-    const dia = new Float64Array(n).fill(NaN);
-    const ovs = new Float64Array(n).fill(NaN);
-    const ok = new Array(n).fill(false);
-    const avgC = [NaN, NaN];
-    for (let c = 0; c < 2; c++) {
-      const K = [];
-      for (let k = 0; k < n; k++) if (cx[k] === c) K.push(k);
-      if (!K.length) continue;
-      for (let j = 0; j < NM; j++) {
-        const e = [];
-        K.forEach(k => { const v = U[X[k]][6][j]; if (el[k] && v != null) e.push(v); });
-        if (!e.length) continue;
-        const q1 = pct(e, .25), q3 = pct(e, .75);
-        const lo = q1 - 3 * (q3 - q1), hi = q3 + 3 * (q3 - q1);
-        const vc = {};
-        K.forEach(k => { const v = U[X[k]][6][j]; vc[k] = v == null ? NaN : Math.min(hi, Math.max(lo, v)); });
-        let mn = Infinity, mx = -Infinity;
-        K.forEach(k => { if (el[k] && !isNaN(vc[k])) { mn = Math.min(mn, vc[k]); mx = Math.max(mx, vc[k]); } });
-        K.forEach(k => {
-          if (isNaN(vc[k])) return;
-          const r = mx > mn ? (vc[k] - mn) / (mx - mn) * 100 : 50;
-          R[k][j] = LOW[j] ? 100 - r : r;
-        });
-      }
-      const ov = {};
-      K.forEach(k => {
-        let sw = 0, sx = 0;
-        for (let j = 0; j < NM; j++) if (!isNaN(R[k][j])) { sw += W[j]; sx += W[j] * R[k][j]; }
-        ov[k] = sw > 0 ? sx / sw : NaN;
-        ovs[k] = ov[k];
-        ok[k] = el[k] && !isNaN(ov[k]);
-      });
-      const okv = K.filter(k => ok[k]).map(k => ov[k]);
-      const p1 = pct(okv, .01), p99 = pct(okv, .99);
-      K.forEach(k => {
-        const v = ov[k];
-        dia[k] = isNaN(v) ? NaN : Math.floor(Math.min(5, Math.max(1, p99 > p1 ? 1 + 4 * (v - p1) / (p99 - p1) : 3)) * 10 + 0.5) / 10;
-      });
-      let dw = 0, dm = 0;
-      K.forEach(k => { if (ok[k]) { dw += U[X[k]][2]; dm += U[X[k]][2] * dia[k]; } });
-      avgC[c] = dw ? dm / dw : NaN;
-    }
-    const pts = new Float64Array(n), reb = new Float64Array(n);
-    for (let k = 0; k < n; k++) if (!ok[k]) { pts[k] = 3.5; reb[k] = 65; }
-    const rank = new Float64Array(n).fill(NaN);
-    for (const st of sel) {
-      for (let c = 0; c < 2; c++) {
-        const I = [];
-        for (let k = 0; k < n; k++) if (ok[k] && cx[k] === c && U[X[k]][1] === st) I.push(k);
-        const avg = avgC[c];
-        I.forEach(k => { let r = 1; I.forEach(m => { if (dia[m] > dia[k]) r++; }); rank[k] = r; });
-        if (I.length >= 3) {
-          let mn = Infinity, mx = -Infinity;
-          I.forEach(k => { mn = Math.min(mn, dia[k]); mx = Math.max(mx, dia[k]); });
-          I.forEach(k => {
-            const f = mx > mn ? (dia[k] - mn) / (mx - mn) : 1;
-            pts[k] = Math.floor(f * 50 + 0.5) / 10;
-            reb[k] = Math.floor(50 + f * 20 + 0.5);
-          });
-        } else if (I.length === 2) {
-          const [a, b] = dia[I[0]] >= dia[I[1]] ? I : [I[1], I[0]];
-          if (dia[a] - dia[b] <= 0.2) {
-            const straddle = (dia[a] >= avg) !== (dia[b] >= avg);
-            [a, b].forEach(k => {
-              if (straddle || dia[k] >= avg) { pts[k] = 5; reb[k] = 60; }
-              else { pts[k] = 2.5; reb[k] = 65; }
-            });
-          } else {
-            pts[a] = 5; reb[a] = 70;
-            if (dia[b] >= avg) { pts[b] = 2.5; reb[b] = 65; }
-            else { pts[b] = 0; reb[b] = 50; }
-          }
-        } else if (I.length === 1) {
-          const k = I[0];
-          if (dia[k] >= avg) { pts[k] = 5; reb[k] = 70; }
-          else { pts[k] = 0; reb[k] = 50; }
-        }
-      }
-    }
-    let tot = SD.base30;
-    const pd = new Map();
-    for (let k = 0; k < n; k++) {
-      const i = X[k], u = U[i], usd = BM * u[2] * pts[k];
-      tot += usd - u[5];
-      const a = acc[i];
-      a.pts.push(pts[k]); a.usd.push(usd); a.reb.push(reb[k]);
-      const pk = pts[k].toFixed(1) + "|" + reb[k];
-      a.pr.set(pk, (a.pr.get(pk) || 0) + 1);
-      if (!isNaN(dia[k]) && ok[k]) { a.dia += dia[k]; a.ov += ovs[k]; }
-      if (!isNaN(rank[k])) { a.rmin = Math.min(a.rmin, rank[k]); a.rmax = Math.max(a.rmax, rank[k]); }
-      stDraw[u[1]] += usd;
-      pd.set(u[0], (pd.get(u[0]) || 0) + usd - u[5]);
-    }
-    Object.keys(stDraw).forEach(st => {
-      const sa = stAcc[st] = stAcc[st] || { n: 0, sum: 0, draws: [] };
-      sa.n++; sa.sum += stDraw[st]; sa.draws.push(stDraw[st]);
+      return { states: entry, draw: STRATA_DRAWS[idx] || 1 };
     });
-    nat[d] = tot;
-    for (let p = 0; p < NP; p++) pSum[p] += base30P[p];
-    pd.forEach((v, p) => { pSum[p] += v; });
-    bigP.forEach((p, k2) => { pDraws[k2][d] = base30P[p] + (pd.get(p) || 0); });
-    if (progress && (d + 1) % 250 === 0) progress(d + 1, N);
   }
 
-  const r0 = (x, k = 0) => isNaN(x) ? null : +x.toFixed(k);
-  const res = { N, seed, optOut: [...optOut].sort(), nat: {}, units: {}, states: {}, parents: {} };
-  const na = Array.from(nat);
-  res.nat = {
-    mean: r0(na.reduce((a, b) => a + b, 0) / N),
-    p5: r0(pct(na, .05)), p25: r0(pct(na, .25)), p50: r0(pct(na, .5)),
-    p75: r0(pct(na, .75)), p95: r0(pct(na, .95)),
-    min: r0(Math.min(...na)), max: r0(Math.max(...na))
-  };
-  const lo = Math.floor(res.nat.min / 2e8) * 2e8, hi = Math.ceil(res.nat.max / 2e8) * 2e8;
-  const nb = Math.max(1, Math.round((hi - lo) / 2e8));
-  const h = new Array(nb).fill(0);
-  na.forEach(v => { h[Math.min(nb - 1, Math.floor((v - lo) / 2e8))]++; });
-  res.nat.hist = h.map((c, i) => [lo + i * 2e8, lo + (i + 1) * 2e8, c]);
-  acc.forEach((a, i) => {
-    if (!a.pts.length) return;
-    const m = a.pts.length;
-    res.units[i] = [
-      m,
-      r0(a.pts.reduce((x, y) => x + y, 0) / m, 2),
-      r0(pct(a.pts, .05), 2),
-      r0(pct(a.pts, .95), 2),
-      r0(a.reb.reduce((x, y) => x + y, 0) / m, 1),
-      r0(a.usd.reduce((x, y) => x + y, 0) / m),
-      r0(pct(a.usd, .05)),
-      r0(pct(a.usd, .95)),
-      a.rmax ? a.rmin : null,
-      a.rmax || null,
-      U[i][3] ? r0(a.dia / m, 2) : null,
-      [...a.pr].map(([k, n]) => { const [p, r] = k.split("|"); return [+p, +r, n]; }),
-      U[i][3] ? r0(a.ov / m, 2) : null
-    ];
-  });
-  Object.entries(stAcc).forEach(([st, a]) => {
-    res.states[st] = [a.n, r0(a.sum / a.n), r0(pct(a.draws, .05)), r0(pct(a.draws, .95))];
-  });
-  for (let p = 0; p < NP; p++) {
-    const k = bigIdx[p];
-    res.parents[p] = k >= 0
-      ? [r0(pSum[p] / N), r0(pct(Array.from(pDraws[k]), .05)), r0(pct(Array.from(pDraws[k]), .95))]
-      : [r0(pSum[p] / N), null, null];
+  /** Count total stratified 12-state combinations across the 7 CMS PCA strata. */
+  function combinationCount(groups) {
+    const norm = normalizeGroups(groups);
+    let total = 1;
+    for (let g = 0; g < norm.length; g++) {
+      const n = norm[g].states.length;
+      const k = norm[g].draw;
+      let c = 1;
+      for (let i = 0; i < k; i++) c = (c * (n - i)) / (i + 1);
+      total *= c;
+    }
+    return total;
   }
-  return res;
+
+  /** Validate user-supplied forced state list against the 7 CMS PCA strata. */
+  function validateForcedStates(groups, forced) {
+    if (!forced) return null;
+    if (!Array.isArray(forced) || forced.length === 0) {
+      throw new Error("Forced states must be a non-empty array.");
+    }
+    const norm = normalizeGroups(groups);
+    const validSet = new Set();
+    for (const grp of norm) for (const st of grp.states) validSet.add(st);
+    const seen = new Set();
+    for (const raw of forced) {
+      const st = String(raw).trim().toUpperCase();
+      if (!validSet.has(st)) throw new Error("State '" + st + "' is not an eligible ADVaNCE MA state.");
+      if (seen.has(st)) throw new Error("Duplicate state '" + st + "' in forced state selection.");
+      seen.add(st);
+    }
+    return [...seen];
+  }
+
+  /** Draw 12 states without replacement within each of the 7 PCA strata (§ 516.100(e)(1)). */
+  function sampleTwelveStates(groups, rng) {
+    const norm = normalizeGroups(groups);
+    const picked = [];
+    for (let g = 0; g < norm.length; g++) {
+      const pool = norm[g].states;
+      const need = norm[g].draw;
+      if (need === 1) {
+        picked.push(pool[Math.floor(rng() * pool.length)]);
+      } else {
+        const first = Math.floor(rng() * pool.length);
+        let second = Math.floor(rng() * (pool.length - 1));
+        if (second >= first) second += 1;
+        picked.push(pool[first], pool[second]);
+      }
+    }
+    return picked;
+  }
+
+  /**
+   * Score one cohort (General Enrollment or D-SNP) across the active drawn states.
+   * Implements § 516.215(d) (Tukey 3xIQR, 0-100 rescaling, 2-decimal Overall Score)
+   * and § 516.220(b) (p1/p99 linear mapping to integer tenths 10..50).
+   */
+  function scoreCohort(scoredUnits, measureCount, weights, lowIsBetterFlags) {
+    const count = scoredUnits.length;
+    const diaTenths = new Map();
+    const overallScores = new Map();
+    if (!count) return { diaTenths, overallScores, avgTenths: 30 };
+
+    const rescaledByUnit = Array.from({ length: count }, () => new Array(measureCount).fill(null));
+    for (let m = 0; m < measureCount; m++) {
+      const rawVals = [];
+      for (let idx = 0; idx < count; idx++) {
+        const v = scoredUnits[idx].vals[m];
+        if (v !== null && v !== undefined && Number.isFinite(v)) rawVals.push(v);
+      }
+      if (!rawVals.length) continue;
+      rawVals.sort((a, b) => a - b);
+      const q1 = quantileSorted(rawVals, 0.25);
+      const q3 = quantileSorted(rawVals, 0.75);
+      const fenceSpan = 3 * (q3 - q1);
+      const lowerFence = q1 - fenceSpan;
+      const upperFence = q3 + fenceSpan;
+
+      const winsorized = new Array(count).fill(null);
+      let minW = Infinity;
+      let maxW = -Infinity;
+      for (let idx = 0; idx < count; idx++) {
+        const v = scoredUnits[idx].vals[m];
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
+        const w = v < lowerFence ? lowerFence : (v > upperFence ? upperFence : v);
+        winsorized[idx] = w;
+        if (w < minW) minW = w;
+        if (w > maxW) maxW = w;
+      }
+
+      const span = maxW - minW;
+      const invert = Boolean(lowIsBetterFlags[m]);
+      for (let idx = 0; idx < count; idx++) {
+        const w = winsorized[idx];
+        if (w === null) continue;
+        let score0100 = span > 0 ? ((w - minW) / span) * 100 : 50.0;
+        if (invert) score0100 = 100.0 - score0100;
+        rescaledByUnit[idx][m] = score0100;
+      }
+    }
+
+    const roundedOverallList = [];
+    for (let idx = 0; idx < count; idx++) {
+      let weightedSum = 0;
+      let weightTotal = 0;
+      for (let m = 0; m < measureCount; m++) {
+        const s = rescaledByUnit[idx][m];
+        if (s !== null) {
+          weightedSum += s * weights[m];
+          weightTotal += weights[m];
+        }
+      }
+      const rounded = weightTotal > 0 ? Math.round((weightedSum / weightTotal) * 100) / 100 : 50.0;
+      overallScores.set(scoredUnits[idx].id, rounded);
+      roundedOverallList.push(rounded);
+    }
+
+    const sortedOveralls = roundedOverallList.slice().sort((a, b) => a - b);
+    const p01 = quantileSorted(sortedOveralls, 0.01);
+    const p99 = quantileSorted(sortedOveralls, 0.99);
+    const pSpan = p99 - p01;
+
+    let sumTenths = 0;
+    for (let idx = 0; idx < count; idx++) {
+      const uid = scoredUnits[idx].id;
+      const ov = overallScores.get(uid);
+      let tenths;
+      if (pSpan <= 0) {
+        tenths = 30;
+      } else {
+        const clamped = ov < p01 ? p01 : (ov > p99 ? p99 : ov);
+        const rawDia = 1.0 + 4.0 * ((clamped - p01) / pSpan);
+        tenths = Math.max(10, Math.min(50, Math.round(rawDia * 10)));
+      }
+      diaTenths.set(uid, tenths);
+      sumTenths += tenths;
+    }
+
+    return { diaTenths, overallScores, avgTenths: sumTenths / count };
+  }
+
+  /**
+   * Allocate ADVaNCE MA benchmark bonus points and rebate shares for one state-cohort (§ 516.230).
+   * Uses exact integer tenths (10..50) so the 0.2-Diamond rule (<= 2 tenths) has zero floating-point error.
+   */
+  function allocateStatePayments(stateScoredIds, diaTenths, avgTenths, tieRule) {
+    const out = new Map();
+    const k = stateScoredIds.length;
+    if (k === 0) return out;
+
+    if (k === 1) {
+      const uid = stateScoredIds[0];
+      const aboveOrEq = diaTenths.get(uid) >= avgTenths;
+      out.set(uid, aboveOrEq ? { pts: 5.0, reb: 70.0 } : { pts: 0.0, reb: 50.0 });
+      return out;
+    }
+
+    if (k === 2) {
+      const u0 = stateScoredIds[0];
+      const u1 = stateScoredIds[1];
+      const t0 = diaTenths.get(u0);
+      const t1 = diaTenths.get(u1);
+      const hiId = t0 >= t1 ? u0 : u1;
+      const loId = t0 >= t1 ? u1 : u0;
+      const hiT = Math.max(t0, t1);
+      const loT = Math.min(t0, t1);
+
+      if (hiT - loT <= 2) {
+        if (hiT < avgTenths) {
+          out.set(hiId, { pts: 2.5, reb: 65.0 });
+          out.set(loId, { pts: 2.5, reb: 65.0 });
+        } else {
+          out.set(hiId, { pts: 5.0, reb: 60.0 });
+          out.set(loId, { pts: 5.0, reb: 60.0 });
+        }
+      } else {
+        out.set(hiId, { pts: 5.0, reb: 70.0 });
+        out.set(loId, { pts: 0.0, reb: 50.0 });
+      }
+      return out;
+    }
+
+    let minT = Infinity;
+    let maxT = -Infinity;
+    for (const uid of stateScoredIds) {
+      const t = diaTenths.get(uid);
+      if (t < minT) minT = t;
+      if (t > maxT) maxT = t;
+    }
+    const spanT = maxT - minT;
+    for (const uid of stateScoredIds) {
+      if (spanT === 0) {
+        out.set(uid, tieRule === "max" ? { pts: 5.0, reb: 70.0 } : { pts: 2.5, reb: 60.0 });
+      } else {
+        const rel = (diaTenths.get(uid) - minT) / spanT;
+        out.set(uid, { pts: 5.0 * rel, reb: 50.0 + 20.0 * rel });
+      }
+    }
+    return out;
+  }
+
+  function roundDec(val, digits) {
+    if (!Number.isFinite(val)) return null;
+    const f = Math.pow(10, digits || 0);
+    return Math.round(val * f) / f;
+  }
+
+  /**
+   * Main Monte Carlo entry point.
+   * Accepts either SIMULATE(data, opts) or legacy positional SIMULATE(data, N, seed, progress, forced, opt).
+   */
+  function SIMULATE(data, optsOrN, legacySeed, legacyProgress, legacyForced, legacyOpt) {
+    let cfg;
+    if (typeof optsOrN === "number" || optsOrN === undefined) {
+      const lo = legacyOpt || {};
+      cfg = {
+        N: optsOrN,
+        seed: legacySeed,
+        progress: legacyProgress,
+        fixedStates: legacyForced,
+        optOut: lo.optOut,
+        tieRule: lo.tieRule
+      };
+    } else {
+      cfg = optsOrN || {};
+    }
+
+    const groups = data.groups;
+    const forcedInput = cfg.fixedStates || cfg.forced || null;
+    const forcedStates = validateForcedStates(groups, forcedInput);
+    const draws = forcedStates ? 1 : Math.max(1, Math.floor(cfg.N || 10000));
+    const seed = (cfg.seed === undefined || cfg.seed === null ? 2026 : cfg.seed) >>> 0;
+    const optOutSet = new Set((cfg.optOut || []).map(s => String(s).trim().toUpperCase()));
+    const tieRule = cfg.tieRule === "max" ? "max" : "midpoint";
+    const progressCb = typeof cfg.progress === "function" ? cfg.progress : null;
+
+    const rawUnits = data.units;
+    const unitCount = rawUnits.length;
+    const parentCount = data.parents.length;
+    const measureCount = data.measures.length;
+    const weights = data.weights;
+    const lowFlags = data.low || [];
+    const base30National = data.base30;
+    const base30ByParent = data.base30P || new Array(parentCount).fill(0);
+
+    const unitsByState = new Map();
+    const parsedUnits = new Array(unitCount);
+    for (let i = 0; i < unitCount; i++) {
+      const u = rawUnits[i];
+      const item = {
+        id: i,
+        parentIdx: u[0],
+        st: u[1],
+        mem: u[2],
+        scored: u[3] === 1,
+        d27: u[4],
+        d30: u[5],
+        vals: u[6],
+        cohort: u[7] ? 1 : 0,
+        curve: u[8] || null,
+        status: u[9] || (u[3] === 1 ? "scored" : "low_enrollment")
+      };
+      parsedUnits[i] = item;
+      if (!unitsByState.has(item.st)) unitsByState.set(item.st, []);
+      unitsByState.get(item.st).push(item);
+    }
+
+    const bigParentSlot = new Int32Array(parentCount).fill(-1);
+    const parentOrder = Array.from({ length: parentCount }, (_, i) => i)
+      .sort((a, b) => (base30ByParent[b] || 0) - (base30ByParent[a] || 0));
+    const trackedParentCount = Math.min(40, parentCount);
+    for (let k = 0; k < trackedParentCount; k++) bigParentSlot[parentOrder[k]] = k;
+
+    const nationalDraws = new Float64Array(draws);
+    const parentSum = new Float64Array(parentCount);
+    const parentDraws = Array.from({ length: trackedParentCount }, () => new Float64Array(draws));
+
+    const unitAcc = Array.from({ length: unitCount }, () => ({
+      pts: [],
+      reb: [],
+      usd: [],
+      diaSum: 0,
+      ovSum: 0,
+      minRank: Infinity,
+      maxRank: 0,
+      pairCounts: new Map()
+    }));
+    const stateAcc = new Map();
+    const rng = createPrng(seed);
+
+    for (let d = 0; d < draws; d++) {
+      const selectedStates = forcedStates || sampleTwelveStates(groups, rng);
+      let nationalTotal = base30National;
+      const parentDelta = new Map();
+
+      const cohortScored = [[], []];
+      const cohortAll = [[], []];
+      for (let s = 0; s < selectedStates.length; s++) {
+        const st = selectedStates[s];
+        const stUnits = unitsByState.get(st);
+        if (!stUnits) continue;
+        const dsnpOptedOut = optOutSet.has(st);
+        for (let j = 0; j < stUnits.length; j++) {
+          const item = stUnits[j];
+          if (item.cohort === 1 && dsnpOptedOut) continue;
+          cohortAll[item.cohort].push(item);
+          if (item.scored) cohortScored[item.cohort].push(item);
+        }
+      }
+
+      const stateDelta = new Map();
+
+      for (let coh = 0; coh < 2; coh++) {
+        const active = cohortAll[coh];
+        if (!active.length) continue;
+        const scoredList = cohortScored[coh];
+        const scoredResult = scoreCohort(scoredList, measureCount, weights, lowFlags);
+
+        const scoredByState = new Map();
+        for (let j = 0; j < scoredList.length; j++) {
+          const it = scoredList[j];
+          if (!scoredByState.has(it.st)) scoredByState.set(it.st, []);
+          scoredByState.get(it.st).push(it.id);
+        }
+
+        const payByUnit = new Map();
+        const rankByUnit = new Map();
+        for (const [, uids] of scoredByState) {
+          const alloc = allocateStatePayments(uids, scoredResult.diaTenths, scoredResult.avgTenths, tieRule);
+          for (const [uid, pr] of alloc) payByUnit.set(uid, pr);
+
+          const ordered = uids.slice().sort((a, b) => scoredResult.diaTenths.get(b) - scoredResult.diaTenths.get(a));
+          let currentRank = 1;
+          for (let r = 0; r < ordered.length; r++) {
+            if (r > 0 && scoredResult.diaTenths.get(ordered[r]) < scoredResult.diaTenths.get(ordered[r - 1])) {
+              currentRank = r + 1;
+            }
+            rankByUnit.set(ordered[r], currentRank);
+          }
+        }
+
+        for (let j = 0; j < active.length; j++) {
+          const item = active[j];
+          const pr = item.scored ? payByUnit.get(item.id) : { pts: LOW_ENROLL_PTS, reb: LOW_ENROLL_REB };
+          const pts = pr.pts;
+          const reb = pr.reb;
+          const advUsd = item.curve
+            ? Math.round(evalCurve(item.curve, pts))
+            : Math.round((item.mem * 12 * (data.bench || 1350) * pts) / 100);
+          const diff = advUsd - item.d30;
+
+          nationalTotal += diff;
+          stateDelta.set(item.st, (stateDelta.get(item.st) || 0) + diff);
+          parentDelta.set(item.parentIdx, (parentDelta.get(item.parentIdx) || 0) + diff);
+
+          const acc = unitAcc[item.id];
+          acc.pts.push(pts);
+          acc.reb.push(reb);
+          acc.usd.push(advUsd);
+          if (item.scored) {
+            acc.diaSum += scoredResult.diaTenths.get(item.id) / 10;
+            acc.ovSum += scoredResult.overallScores.get(item.id);
+            const rk = rankByUnit.get(item.id);
+            if (rk < acc.minRank) acc.minRank = rk;
+            if (rk > acc.maxRank) acc.maxRank = rk;
+          }
+          const pairKey = pts.toFixed(2) + "|" + reb.toFixed(1);
+          acc.pairCounts.set(pairKey, (acc.pairCounts.get(pairKey) || 0) + 1);
+        }
+      }
+
+      nationalDraws[d] = nationalTotal;
+
+      for (let s = 0; s < selectedStates.length; s++) {
+        const st = selectedStates[s];
+        let stModelBase = (data.rest30 && data.rest30[st]) || 0;
+        const stUnits = unitsByState.get(st);
+        if (stUnits) {
+          for (let j = 0; j < stUnits.length; j++) stModelBase += stUnits[j].d30;
+        }
+        const stTotal = stModelBase + (stateDelta.get(st) || 0);
+        if (!stateAcc.has(st)) stateAcc.set(st, { count: 0, sum: 0, draws: [] });
+        const sa = stateAcc.get(st);
+        sa.count += 1;
+        sa.sum += stTotal;
+        sa.draws.push(stTotal);
+      }
+
+      for (let p = 0; p < parentCount; p++) {
+        const val = (base30ByParent[p] || 0) + (parentDelta.get(p) || 0);
+        parentSum[p] += val;
+        const slot = bigParentSlot[p];
+        if (slot >= 0) parentDraws[slot][d] = val;
+      }
+
+      if (progressCb && (d + 1) % 250 === 0) progressCb(d + 1, draws);
+    }
+
+    const natArr = Array.from(nationalDraws);
+    const natMin = natArr.reduce((a, b) => (b < a ? b : a), Infinity);
+    const natMax = natArr.reduce((a, b) => (b > a ? b : a), -Infinity);
+    const natMean = natArr.reduce((a, b) => a + b, 0) / draws;
+
+    const binWidth = 2e8;
+    const histLo = Math.floor(natMin / binWidth) * binWidth;
+    const histHi = Math.ceil(natMax / binWidth) * binWidth;
+    const binCount = Math.max(1, Math.round((histHi - histLo) / binWidth));
+    const bins = new Array(binCount).fill(0);
+    for (let i = 0; i < natArr.length; i++) {
+      const idx = Math.min(binCount - 1, Math.floor((natArr[i] - histLo) / binWidth));
+      bins[idx] += 1;
+    }
+
+    const res = {
+      N: draws,
+      seed,
+      optOut: [...optOutSet].sort(),
+      fixedStates: forcedStates,
+      tieRule,
+      combinations: combinationCount(groups),
+      nat: {
+        mean: roundDec(natMean, 0),
+        p5: roundDec(quantile(natArr, 0.05), 0),
+        p25: roundDec(quantile(natArr, 0.25), 0),
+        p50: roundDec(quantile(natArr, 0.50), 0),
+        p75: roundDec(quantile(natArr, 0.75), 0),
+        p95: roundDec(quantile(natArr, 0.95), 0),
+        min: roundDec(natMin, 0),
+        max: roundDec(natMax, 0),
+        hist: bins.map((c, idx) => [histLo + idx * binWidth, histLo + (idx + 1) * binWidth, c])
+      },
+      units: {},
+      states: {},
+      parents: {}
+    };
+
+    for (let i = 0; i < unitCount; i++) {
+      const acc = unitAcc[i];
+      const n = acc.pts.length;
+      if (!n) continue;
+      const scored = parsedUnits[i].scored;
+      res.units[i] = [
+        n,
+        roundDec(acc.pts.reduce((a, b) => a + b, 0) / n, 2),
+        roundDec(quantile(acc.pts, 0.05), 2),
+        roundDec(quantile(acc.pts, 0.95), 2),
+        roundDec(acc.reb.reduce((a, b) => a + b, 0) / n, 1),
+        roundDec(acc.usd.reduce((a, b) => a + b, 0) / n, 0),
+        roundDec(quantile(acc.usd, 0.05), 0),
+        roundDec(quantile(acc.usd, 0.95), 0),
+        acc.maxRank ? acc.minRank : null,
+        acc.maxRank || null,
+        scored ? roundDec(acc.diaSum / n, 2) : null,
+        [...acc.pairCounts].map(([key, cnt]) => {
+          const parts = key.split("|");
+          return [Number(parts[0]), Number(parts[1]), cnt];
+        }),
+        scored ? roundDec(acc.ovSum / n, 2) : null
+      ];
+    }
+
+    for (const [st, sa] of stateAcc) {
+      res.states[st] = [
+        sa.count,
+        roundDec(sa.sum / sa.count, 0),
+        roundDec(quantile(sa.draws, 0.05), 0),
+        roundDec(quantile(sa.draws, 0.95), 0)
+      ];
+    }
+
+    for (let p = 0; p < parentCount; p++) {
+      const slot = bigParentSlot[p];
+      if (slot >= 0) {
+        const arr = Array.from(parentDraws[slot]);
+        res.parents[p] = [
+          roundDec(parentSum[p] / draws, 0),
+          roundDec(quantile(arr, 0.05), 0),
+          roundDec(quantile(arr, 0.95), 0)
+        ];
+      } else {
+        res.parents[p] = [roundDec(parentSum[p] / draws, 0), null, null];
+      }
+    }
+
+    return res;
+  }
+
+  SIMULATE.helpers = {
+    createPrng,
+    quantile,
+    evalCurve,
+    normalizeGroups,
+    combinationCount,
+    validateForcedStates,
+    sampleTwelveStates,
+    scoreCohort,
+    allocateStatePayments
+  };
+  SIMULATE.workerSource = function workerSource() {
+    return buildAdvanceEngine.toString() + ";buildAdvanceEngine(self);";
+  };
+
+  if (root) root.SIMULATE = SIMULATE;
+  return SIMULATE;
 }
 
-if (typeof module !== 'undefined' && module.exports) module.exports = SIMULATE;
-if (typeof window !== 'undefined') window.SIMULATE = SIMULATE;
+const _SIM = buildAdvanceEngine(typeof window !== "undefined" ? window : globalThis);
+if (typeof module !== "undefined" && module.exports) module.exports = _SIM;

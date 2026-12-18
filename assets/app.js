@@ -11,14 +11,15 @@
   const byId = Object.fromEntries(contracts.map(c => [c.id, c]));
   const measures = S.measures;
   const byKey = Object.fromEntries(measures.map(m => [m.key, m]));
-  const local = contracts.filter(c => c.scope === "local");
+  const local = contracts.filter(c => c.scope === "local" || c.scope === "pffs");
   const PRE = {};
   Object.values(S.states).forEach(s => { PRE[s.pre] = s.st; });
   const byFips = {};
   contracts.forEach(c => (c.fips || []).forEach(f => { (byFips[f] = byFips[f] || []).push(c.id); }));
   const unitBy = {};
   S.units.forEach(u => { unitBy[u.parent.trim() + "|" + u.st] = u; });
-  const BENCH = S.meta.benchmark;
+  const CAI_MAPD = (S.meta && S.meta.caiTable12) || { "1": -0.069659, "2": -0.036054, "3": -0.010250, "4": 0.008676, "5": 0.042618, "6": 0.075637, "7": 0.108248 };
+  const BENCH = (window.RATES && window.RATES.meta && window.RATES.meta.natB0) ? Math.round(window.RATES.meta.natB0) : S.meta.benchmark;
   const BM = BENCH * 12 / 100;
 
   // ---- ADVaNCE MA Diamond data (data/diamond.js) ----
@@ -42,9 +43,59 @@
   const localByParent = {};
   local.forEach(c => { const p = c.parent.trim(); (localByParent[p] = localByParent[p] || []).push(c); });
   function rtOf(id, ab) { const x = RTC[id]; return x && x[ab] ? x[ab] : null; }
-  function r30Of(c) { return c.fit && c.fit.y30 ? c.fit.y30.rating : null; }
-  // r = [members, 0% bonus rate, 5% bonus rate, dollars per ADVaNCE point]; a missing rating uses the new-plan rule (3.5% bonus).
-  function bStars(r, s) { return s == null ? r[1] + 0.7 * (r[2] - r[1]) : s >= 4 ? r[2] : r[1]; }
+  function halfStar(x) { return Math.min(5, Math.max(1, Math.floor(x * 2 + 0.5) / 2)); }
+  function y30FitFor(c, mtmMode) {
+    const base = c && c.fit && c.fit.y30;
+    if (!base) return null;
+    if (!mtmMode || mtmMode === "omit") return base;
+    const mtmStar = Number(mtmMode);
+    let numA = 0, denA = 0, nA = 0, numN = 0, denN = 0;
+    measures.forEach(m => {
+      if (!m.w30) return;
+      const v = c.m27 && c.m27[m.key];
+      if (!v || v[1] == null) return;
+      numA += v[1] * m.w30; denA += m.w30; nA++;
+      if (m.code !== "C29" && m.code !== "D04") { numN += v[1] * m.w30; denN += m.w30; }
+    });
+    numA += mtmStar; denA += 1; nA++;
+    numN += mtmStar; denN += 1;
+    const cai = base.cai != null ? base.cai : (CAI_MAPD[String(c.fac || "")] || 0);
+    const meanA = numA / denA;
+    const meanN = denN ? numN / denN : meanA;
+    const sA = meanA + cai, sN = meanN + cai;
+    const held = halfStar(sN) >= 4.5 && sN > sA;
+    const sF = held ? sN : sA;
+    return { rating: halfStar(sF), score: +sF.toFixed(4), mean: +meanA.toFixed(4), rf: 0, cai, n: nA, held };
+  }
+  function r30Of(c) { const f = y30FitFor(c, state.mtm); return f ? f.rating : null; }
+  // r = [members, b0, b35, b5, curve[11]] from CMS CY2027 Risk2027.csv (county-capped before enrollment weighting)
+  function bStars(r, s) { return s == null ? r[2] : s >= 4 ? r[3] : r[1]; }
+  function bAdv(r, p) {
+    const curve = r[4];
+    if (!Array.isArray(curve) || !curve.length) return r[1];
+    const clamped = Math.max(0, Math.min(5, p));
+    const pos = clamped * 2;
+    const lo = Math.floor(pos), hi = Math.min(curve.length - 1, lo + 1);
+    return lo === hi ? curve[lo] : curve[lo] + (curve[hi] - curve[lo]) * (pos - lo);
+  }
+  function bonusPM(c, ab, s) {
+    const r = rtOf(c.id, ab);
+    if (!r) return s == null ? 0 : s >= 4 ? BENCH * 0.05 : 0;
+    return Math.max(0, bStars(r, s) - r[1]);
+  }
+  function bonusAdvPM(c, ab, pairs) {
+    const r = rtOf(c.id, ab);
+    if (!r) return 0;
+    let t = 0, n = 0;
+    pairs.forEach(([p, , k]) => { t += k * Math.max(0, bAdv(r, p) - r[1]); n += k; });
+    return n ? t / n : 0;
+  }
+  function cBonus(c, yr) {
+    const s = yr === 30 ? r30Of(c) : yr === 26 ? c.ov26 : c.ov27;
+    let t = 0;
+    Object.entries(c.st || {}).forEach(([ab, n]) => { if (n > 0) t += n * 12 * bonusPM(c, ab, s); });
+    return t;
+  }
   function rbStars(s) { return s == null ? 65 : rebateOf(s); }
   function bidPM(c, r) { return state.bidRatio / 100 * bStars(r, c.ov27); }
   function rebPM(c, ab, yr) {
@@ -58,11 +109,13 @@
     if (!r) return 0;
     const bid = bidPM(c, r);
     let t = 0, n = 0;
-    pairs.forEach(([p, rb, k]) => { t += k * rb / 100 * Math.max(0, Math.min(r[2], r[1] + p * r[3]) - bid); n += k; });
+    pairs.forEach(([p, rb, k]) => { t += k * rb / 100 * Math.max(0, bAdv(r, p) - bid); n += k; });
     return n ? t / n : 0;
   }
   function cReb(c, yr) { let t = 0; Object.entries(c.st || {}).forEach(([ab, n]) => { if (n > 0) t += n * 12 * rebPM(c, ab, yr); }); return t; }
-  function unitPieces(u) { return u.ids.map(([id, n]) => [byId[id], n]).filter(x => x[0]); }
+  function unitPieces(u) {
+    return u.ids.map(([id, n, , unr]) => [byId[id] || { id, ov27: null, ov26: null, fit: null, unrated: !!unr }, n]);
+  }
   function unitReb(u, yr) { let t = 0; unitPieces(u).forEach(([c, n]) => { t += n * 12 * rebPM(c, u.st, yr); }); return t; }
   function unitRebAdv(u, s, out) {
     if (out || !s || !s[11]) return unitReb(u, 30);
@@ -111,33 +164,30 @@
     });
     return { t27, t30, adv };
   }
-  function dv(bonus, reb) { if (bonus == null) return null; return state.dollarView === "bonus" ? bonus : state.dollarView === "rebate" ? reb : bonus + reb; }
-  const DV_LABEL = { bonus: "Quality bonus", rebate: "Estimated rebate", total: "Bonus + estimated rebate" };
-  function dvShort() { return { bonus: "Bonus", rebate: "Est. rebate", total: "Bonus + est. rebate" }[state.dollarView]; }
+  function dv(bonus, reb) { if (bonus == null) return null; return state.dollarView === "rebate" ? reb : bonus; }
+  const DV_LABEL = { bonus: "Benchmark bonus adjustment", rebate: "Estimated beneficiary rebate" };
+  function dvShort() { return state.dollarView === "rebate" ? "Est. rebate" : "Benchmark bonus"; }
   function fmtBid(x) { return (x % 1 ? x.toFixed(1) : String(x)) + "%"; }
   function dvCaption() {
-    return "<span class='dvcap'>Dollars: <b>" + DV_LABEL[state.dollarView] + "</b>" + fn(state.dollarView === "bonus" ? "illus" : state.dollarView === "rebate" ? "rebate" : "bonusplus") + (state.dollarView === "bonus" ? "" : " at a " + fmtBid(state.bidRatio) + " bid ratio" + fn("bidratio")) + " · <a href='#rebcard' data-jump='rebcard'>change</a></span>";
+    return "<span class='dvcap'>Dollars: <b>" + DV_LABEL[state.dollarView] + "</b>" + fn(state.dollarView === "rebate" ? "rebate" : "illus") + (state.dollarView === "bonus" ? "" : " at a " + fmtBid(state.bidRatio) + " fixed bid ratio" + fn("bidratio")) + " · <a href='#rebcard' data-jump='rebcard'>change</a></span>";
   }
   function rebateCard(where) {
     if (!RT) return "";
     const n = natReb();
     const m = RT.meta;
     const isD = where === "diamond";
-    const nat = natNow();
-    const seg = ["bonus", "rebate", "total"].map(k => '<button type="button" data-dv="' + k + '" class="' + (state.dollarView === k ? "on" : "") + '" aria-pressed="' + (state.dollarView === k) + '">' + DV_LABEL[k] + "</button>").join("");
-    const b27 = S.meta.national.today, b30 = S.meta.national.p30, bA = nat.mean;
-    return '<div class="card mt rebcard" id="rebcard"><div class="kicker">Rebate estimate · set by the bid ratio</div>' +
-      "<h3>At bids of " + fmtBid(state.bidRatio) + " of the benchmark" + fn("bidratio") + ", estimated rebates" + fn("rebate") + " are " + money(n.t27) + " a year today and " + money(n.t30) + " under the proposed 2030 Star Ratings" + (isD ? ", and " + money(n.adv) + " expected with ADVaNCE MA" : "") + "</h3>" +
-      '<div class="rebctl"><div class="bidbox"><label for="bidr">Bid ratio <span class="muted">(bid as % of benchmark)</span></label><div class="bidrow"><span class="muted small">70%</span><input type="range" id="bidr" min="' + BID_MIN + '" max="' + BID_MAX + '" step="0.5" value="' + state.bidRatio + '" aria-describedby="bidnote"><span class="muted small">110%</span>' +
+    const seg = ["bonus", "rebate"].map(k => '<button type="button" data-dv="' + k + '" class="' + (state.dollarView === k ? "on" : "") + '" aria-pressed="' + (state.dollarView === k) + '">' + DV_LABEL[k] + "</button>").join("");
+    return '<div class="card mt rebcard" id="rebcard"><div class="kicker">Rebate estimate · fixed-bid scenario (shown separately from benchmark bonus)</div>' +
+      "<h3>At fixed bids of " + fmtBid(state.bidRatio) + " of 2027 benchmarks" + fn("bidratio") + ", estimated rebates" + fn("rebate") + " are " + money(n.t27) + "/yr today and " + money(n.t30) + "/yr under proposed 2030 Star Ratings" + (isD ? ", and " + money(n.adv) + "/yr expected in the illustrative CY2032 ADVaNCE scenario" : "") + "</h3>" +
+      '<div class="rebctl"><div class="bidbox"><label for="bidr">Bid ratio <span class="muted">(bid as % of 2027 benchmark)</span></label><div class="bidrow"><span class="muted small">70%</span><input type="range" id="bidr" min="' + BID_MIN + '" max="' + BID_MAX + '" step="0.5" value="' + state.bidRatio + '" aria-describedby="bidnote"><span class="muted small">110%</span>' +
       '<span class="bidnum"><input type="number" id="bidn" min="' + BID_MIN + '" max="' + BID_MAX + '" step="0.5" value="' + state.bidRatio + '" aria-label="Bid ratio, percent of benchmark"> %</span>' +
       (state.bidRatio !== BID_DEF ? '<button type="button" class="ghost" id="bidreset">Reset to ' + BID_DEF + "%</button>" : "") + "</div></div>" +
       '<div class="cl"><span>Dollar columns below show</span><div class="toggle" role="group" aria-label="Dollar columns">' + seg + "</div></div></div>" +
-      '<p class="small muted" id="bidnote">Default ' + BID_DEF + "%: MedPAC estimates 2026 MA bids averaged 77% of benchmarks, enrollment-weighted (<a href='" + m.bidUrl + "'>July 2026 Data Book, Chart 9-7</a>). CMS’s CY2027 rate book uses individual-market bid-to-benchmark ratios of 77.7%–78.7% to set employer-plan rates. One ratio applies to every contract; a bid at or above the benchmark" + fn("benchmark") + " earns no rebate. Rebate dollars are a Stars Desk estimate" + fn("rebmethod") + ", not CMS data. At this ratio the estimate averages $" + Math.round(n.t27 / (m.members * 12)) + " per member per month today; MedPAC puts the average 2026 rebate at $218 per member per month (Chart 9-8, employer plans excluded).</p>" +
+      '<p class="small muted" id="bidnote">Benchmark bonus adjustments and estimated beneficiary rebates are shown separately (never summed) because rebates already capture 50%–70% of benchmark increases when bids are below benchmarks. Default ' + BID_DEF + "%: MedPAC estimates 2026 MA bids averaged 77% of benchmarks (<a href='" + m.bidUrl + "'>July 2026 Data Book, Chart 9-7</a>). Rebates are a fixed-bid scenario estimate" + fn("rebmethod") + " averaging $" + Math.round(n.t27 / (m.members * 12)) + " PMPM today; actual plan bids vary and are not public.</p>" +
       '<div class="kpis">' + kpi("Est. rebate today", moneyFull(n.t27), "2027 Star Ratings rebate shares" + fn("rebshare")) +
       kpi("Est. rebate, 2030 Star Ratings", moneyFull(n.t30), "<span class='" + clsChg(chg(n.t30, n.t27)) + "'>" + fmtChg(chg(n.t30, n.t27)) + "</span> vs today") +
-      (isD ? kpi("Est. rebate with ADVaNCE MA", moneyFull(n.adv), "Expected across draws" + fn("ifpicked") + " · <span class='" + clsChg(chg(n.adv, n.t30)) + "'>" + fmtChg(chg(n.adv, n.t30)) + "</span> vs 2030 Stars") : "") +
-      kpi("Bonus + est. rebate" + fn("bonusplus"), moneyFull(b27 + n.t27) + " <span class='kpi-unit'>today</span>", money(b30 + n.t30) + " under 2030 Stars" + (isD ? " · " + money(bA + n.adv) + " with ADVaNCE" : "")) + "</div>" +
-      srcLine("<a href='" + m.ratebookUrl + "'>CMS CY2027 MA Rate Book</a> county rates (0% and 5% bonus columns); CMS October 2026 county enrollment; <a href='" + m.bidUrl + "'>MedPAC July 2026 Data Book</a>; 42 CFR 422.258 and 422.266" + (isD ? "; proposed § 516.230(b) benchmark adjustment and § 516.230(c) rebate percentage" : "") + ".") + "</div>";
+      (isD ? kpi("Est. rebate, CY2032 ADVaNCE scenario", moneyFull(n.adv), "Expected across simulated draws" + fn("ifpicked") + " · <span class='" + clsChg(chg(n.adv, n.t30)) + "'>" + fmtChg(chg(n.adv, n.t30)) + "</span> vs 2030 Stars") : "") + "</div>" +
+      srcLine("<a href='" + m.ratebookUrl + "'>CMS CY2027 MA Rate Book &amp; Calculation Data (Risk2027.csv)</a> county FFS rates, Pre-ACA statutory caps, and double-bonus flags; CMS county enrollment; <a href='" + m.bidUrl + "'>MedPAC July 2026 Data Book</a>; 42 CFR 422.258 and 422.266" + (isD ? "; proposed § 516.230(b)-(c) and § 516.600(j)(2)" : "") + ".") + "</div>";
   }
   function bindRebate() {
     const r = document.getElementById("bidr"), n = document.getElementById("bidn");
@@ -177,15 +227,14 @@
     opp: ["Room to improve", "How far the member-weighted median falls short of 5 stars, added to the spread of the middle 80% of members, with both measured in stars on that measure’s cut points."],
     proj: ["2029 and 2030 projections", "Stars Desk recalculates each contract’s overall rating with the measures and weights CMS has finalized for 2029 or proposed for 2030, holding 2027 results and cut points constant. Not CMS ratings."],
     qbp: ["QBP", "Quality bonus payment: a 5-percentage-point increase in the county benchmark for contracts rated 4 stars or higher, doubled to 10 points in qualifying “double-bonus” counties (42 CFR 422.258(d)(7))."],
-    points: ["Bonus points", "Percentage points added to the benchmark. Star Ratings: 5 at 4 stars or higher, otherwise 0. ADVaNCE MA: 0 to 5 by in-state rank within the cohort, or a fixed 3.5 for low enrollment (proposed § 516.230(b)). The 5th–95th range shows how much the points move between draws."],
-    illus: ["Illustrative bonus dollars", "Members × 12 months × one flat $1,350 monthly benchmark × bonus points ÷ 100. It is a consistent yardstick, not a CMS payment: no county benchmarks, risk adjustment, or double-bonus counties."],
+    points: ["Bonus points", "Percentage points added to the county benchmark (before Pre-ACA statutory caps). Star Ratings: 5 points at 4+ stars (doubled to 10 in qualifying counties), 3.5 for new/unrated plans, 0 below 4 stars. ADVaNCE MA: 0 to 5 points by relative Diamond score distance from the state-cohort min/max (3+ orgs), 2-org close-score rules (within 0.2 Diamonds), or fixed 3.5 for low enrollment/unrated/insufficient data (proposed § 516.230(b); double-bonus eliminated under § 516.600(j)(2)). Note: proposed § 516.230(c)(2)(iii) awards a 60% rebate to 2-org pairs within 0.2 Diamonds at/above or straddling cohort average versus 65% below average — implemented verbatim here as a likely CMS drafting anomaly."],
+    illus: ["Benchmark bonus adjustment", "County-weighted CMS CY2027 MA Rate Book benchmark dollars above the 0% base rate (Risk2027.csv, risk score 1.0, Pre-ACA caps applied at the county level before enrollment weighting). Star Ratings include current-law double-bonus counties; ADVaNCE MA eliminates double-bonus under proposed § 516.600(j)(2). Shown separately from estimated rebates."],
     pmpm: ["PMPM", "Per member per month."],
     rebshare: ["Rebate share", "The percentage of the gap between benchmark and bid that Medicare pays the plan as a rebate: 70% at 4.5 stars or higher, 65% at 3.5 to 4 stars, 50% below 3.5 (42 CFR 422.266). Under ADVaNCE MA it runs from 50% to 70% by in-state rank (proposed § 516.230(c))."],
     rebate: ["Estimated rebate", "Rebate share × (benchmark − bid) × members × 12, when the bid is below the benchmark. A bid at or above the benchmark gets no rebate. Plans must spend rebates on extra benefits or lower premiums. CMS does not publish rebates by contract, so this is an estimate driven by the bid-ratio slider."],
     benchmark: ["Benchmark", "The most Medicare pays per member per month for Part A and B benefits in a county, for a member of average risk. Benchmarks are set by county; a plan covering several counties is compared with the average of its county benchmarks weighted by projected enrollment (42 CFR 422.258). Stars Desk uses CMS’s CY2027 county rates weighted by each contract’s October 2026 county members."],
     bid: ["Bid", "The plan’s own estimate of what it needs per member per month to provide Part A and B benefits, including administration and margin (42 CFR 422.254). Each PBP files one bid; bids are not public."],
     bidratio: ["Bid ratio", "Bid as a percentage of the benchmark. Stars Desk applies one ratio to every contract against its benchmark today (2027 Star Ratings) and holds that bid fixed under the 2030 and ADVaNCE MA scenarios, so only the benchmark and rebate share move. Default 77%: MedPAC’s 2026 enrollment-weighted average (July 2026 Data Book, Chart 9-7)."],
-    bonusplus: ["Bonus + estimated rebate", "Adds the two figures. They overlap: the quality bonus raises the benchmark, so for a plan bidding below its benchmark the rebate already includes 50%–70% of the bonus. Use it to compare scenarios, not as cash received."],
     rebmethod: ["How the rebate estimate is built", "Benchmarks: CMS CY2027 Rate Book county rates at a risk score of 1.0, weighted by each contract’s October 2026 county members in the state. Star Ratings: the 0% bonus rate below 4 stars and the 5% bonus rate at 4 stars or higher; the 5% column already includes double-bonus counties and the statutory benchmark cap. Contracts without a rating use the new-plan rule (3.5% bonus, 65% rebate). ADVaNCE MA: the 0% rate plus the simulated points, each point worth 1% of the applicable percentage without doubling (proposed § 516.230(b) replaces 42 CFR 422.258(d)(7)), capped at the 5% rate; the rebate share comes from the same draw (§ 516.230(c)), averaged over the draws that pick the state. Not modeled: actual risk scores and coding adjustment, Part D, plan-specific bids, and 2029 or later rate changes. Employer-plan members use the same ratio, since CMS sets employer-plan rates from individual-market bid ratios."],
     advance: ["ADVaNCE MA", "Aligning Data and Value to Nurture Competition and Efficiency in Medicare Advantage: a mandatory CMS Innovation Center model in proposed rule CMS-4214-P2 (42 CFR part 516). In 12 randomly selected states it would replace Star Ratings–based payment with Diamond Ratings."],
     ovscore: ["Overall score (/100)", "The ADVaNCE MA Overall Score under proposed § 516.215(d)(2)(iii): the weighted average of an organization\u2019s rescaled 0\u2013100 measure scores, computed within the cohort across the 12 picked states, before conversion to the 1.0\u20135.0 Diamond scale (proposed § 516.220). The column shows the average across the draws in which the state is picked, or the score from your own 12-state scenario. Unscored units (low enrollment, too few measures, opted-out D-SNPs) show \u2014."],
@@ -251,10 +300,12 @@
     starsMetric: "p30",
     diaMetric: "adv",
     bidRatio: BID_DEF,
-    dollarView: "total",
+    dollarView: "bonus",
+    mtm: "omit",
     ruleState: "",
     ruleSort: { k: "mem", d: -1 },
     simRun: null,
+    simSeed: DM ? DM.meta.seed : 2026,
     simLabel: "Published draw: 10,000 simulations, seed 2026, no D-SNP opt-outs",
     simBusy: false,
     optOut: [],
@@ -933,7 +984,7 @@
     const qbpNote = c.scope === "cost"
       ? "<p class='note'>This is an Section 1876 cost plan. It has a Star Rating and is listed here. It is not paid the Medicare Advantage quality bonus, so this page does not turn the rating into dollars.</p>"
       : c.scope !== "local"
-        ? "<p class='note'>Illustrative dollars below use the same flat $1,350 benchmark as local MA. They are not included in the state bonus totals, which stay on local MA.</p>"
+        ? "<p class='note'>Benchmark bonus figures below use CMS CY2027 county benchmarks where available (fallback: national weighted base benchmark). They are not included in the state local/PFFS bonus totals.</p>"
         : "";
 
     main.innerHTML =
@@ -1001,24 +1052,25 @@
       : "No ADVaNCE-eligible state";
     const low = su && su[10] == null;
     let inModel = 0, advDollars = null;
+    const bonusYrs = [cBonus(c, 26), cBonus(c, 27), cBonus(c, 30)];
     if (chosen) {
-      advDollars = 0;
+      advDollars = bonusYrs[2];
       pieces.forEach(p => {
         inModel += p.n;
         const s = optd && p.u.cohort === "D" ? null : unitSim(p.u);
-        advDollars += p.n * BM * (s ? s[1] : (qPoints(r30) || 0));
+        const advPm = s && s[11] ? bonusAdvPM(c, chosen, s[11]) : bonusPM(c, chosen, r30);
+        advDollars += p.n * 12 * (advPm - bonusPM(c, chosen, r30));
       });
-      advDollars += Math.max(0, mem - inModel) * BM * (qPoints(r30) || 0);
     }
-    const csv = [["Column", "Rating", "Bonus points", "Rebate", "Illustrative dollars at this contract's county members"]];
-    let html = "<h3>Illustrative bonus and estimated rebate for this contract" + fn("illus") + "</h3><div class='tw'><table><thead><tr><th></th><th class='r'>2026</th><th class='r'>2027</th><th class='r'>2030 projection</th><th class='r'>" + head + "</th></tr></thead><tbody>";
+    const csv = [["Column", "Rating", "Bonus points", "Rebate %", "Benchmark bonus adjustment / yr (CY2027 county rates)"]];
+    let html = "<h3>Benchmark bonus adjustment and estimated rebate for this contract" + fn("illus") + "</h3><div class='tw'><table><thead><tr><th></th><th class='r'>2026</th><th class='r'>2027</th><th class='r'>2030 projection</th><th class='r'>CY2032 ADVaNCE (" + head + ")</th></tr></thead><tbody>";
     const line = (label, vals) => "<tr><td>" + label + "</td>" + vals.map(v => "<td class='r'>" + v + "</td>").join("") + "</tr>";
-    const lastRating = !chosen ? "—" : out ? "Out of Diamond" : su ? (low ? "Fixed score" : su[10].toFixed(1) + " diamonds" + (pieces.length > 1 ? " (" + COH[main1.u.cohort] + ")" : "")) : optd ? "D-SNPs opted out" : "—";
+    const lastRating = !chosen ? "—" : out ? "Out of Diamond" : pieces.length > 1 ? "Mixed (" + pieces.length + " cohorts — see below)" : su ? (low ? "Fixed +3.5 pts" : su[10].toFixed(1) + " diamonds") : optd ? "D-SNPs opted out" : "—";
     html += line("Rating", [stars(c.ov26), stars(c.ov27), stars(r30), lastRating]);
-    html += line("Bonus points" + fn("points"), [qPoints(c.ov26) ?? "—", qPoints(c.ov27) ?? "—", qPoints(r30) ?? "—", su ? su[1].toFixed(1) + (su[2] !== su[3] ? " (" + su[2].toFixed(1) + "–" + su[3].toFixed(1) + ")" : "") : chosen ? (qPoints(r30) ?? "—") + " (Star Ratings)" : "—"]);
-    html += line("Rebate share" + fn("rebshare"), [c.ov26 == null ? "—" : rebateOf(c.ov26) + "%", c.ov27 == null ? "—" : rebateOf(c.ov27) + "%", r30 == null ? "—" : rebateOf(r30) + "%", su ? Math.round(su[4]) + "%" : "—"]);
-    html += line("Dollars / year", rows.map(r => r[2] == null ? "—" : money(dollars(mem, r[2]))).concat([advDollars == null ? "—" : money(advDollars)]));
-    const showReb = RT && c.scope === "local";
+    html += line("Bonus points" + fn("points"), [qPoints(c.ov26) ?? "—", qPoints(c.ov27) ?? "—", qPoints(r30) ?? "—", pieces.length > 1 ? "By cohort (below)" : su ? su[1].toFixed(1) + (su[2] !== su[3] ? " (" + su[2].toFixed(1) + "–" + su[3].toFixed(1) + ")" : "") : chosen ? (qPoints(r30) ?? "—") + " (Star Ratings)" : "—"]);
+    html += line("Rebate share" + fn("rebshare"), [c.ov26 == null ? "—" : rebateOf(c.ov26) + "%", c.ov27 == null ? "—" : rebateOf(c.ov27) + "%", r30 == null ? "—" : rebateOf(r30) + "%", pieces.length > 1 ? "By cohort (below)" : su ? Math.round(su[4]) + "%" : "—"]);
+    html += line("Benchmark bonus adj. / yr", rows.map((r, i) => r[2] == null ? "—" : money(bonusYrs[i])).concat([advDollars == null ? "—" : money(advDollars)]));
+    const showReb = RT && (c.scope === "local" || c.scope === "pffs");
     if (showReb) {
       let advReb = null;
       if (chosen) {
@@ -1029,14 +1081,31 @@
         });
       }
       const rb = [cReb(c, 26), cReb(c, 27), cReb(c, 30)];
-      html += line("Est. rebate / year" + fn("rebate"), rb.map(money).concat([advReb == null ? "—" : money(advReb)]));
-      html += line("Bonus + est. rebate" + fn("bonusplus"), rows.map((r, i) => r[2] == null ? "—" : money(dollars(mem, r[2]) + rb[i])).concat([advDollars == null || advReb == null ? "—" : money(advDollars + advReb)]));
+      html += line("Est. beneficiary rebate / yr" + fn("rebate"), rb.map(money).concat([advReb == null ? "—" : money(advReb)]));
     }
     html += "</tbody></table></div>";
-    if (showReb) html += "<p class='muted small'>Rebate rows assume a bid of " + fmtBid(state.bidRatio) + " of the benchmark" + fn("bidratio") + ", measured against this contract’s county benchmarks" + fn("benchmark") + " and held fixed in every column. <a href='#/diamond'>Change the bid ratio on the Diamond Ratings tab</a>.</p>";
-    html += "<p class='muted small'>Dollars = " + num(mem) + " county-reported members × $" + BENCH.toLocaleString() + " × 12 × bonus points ÷ 100. Star Ratings pay 5 points at 4 stars or higher and 0 below; double-bonus counties are not modeled. ADVaNCE pays the parent organization by state and cohort; this contract’s members in the model (" + num(inModel) + " in the selected state) get the parent’s simulated points, and everyone else keeps the 2030 Star Ratings points. The range is the 5th to 95th percentile of draws in which that state is picked. The parent’s state totals are on the <a href='#/diamond" + (chosen ? "?state=" + chosen : "") + "'>Diamond Ratings</a> tab.</p>";
-    rows.forEach(r => csv.push([r[0], r[1], r[2], rebateOf(r[1]), r[2] == null ? "" : Math.round(dollars(mem, r[2]))]));
-    if (chosen) csv.push(["ADVaNCE if " + chosen + " is picked", su ? su[10] : "", su ? su[1] : "", su ? su[4] : "", advDollars == null ? "" : Math.round(advDollars)]);
+    if (chosen && (pieces.length > 1 || (pieces.length > 0 && inModel < mem))) {
+      let bk = "<div class='tw mt-s'><table><thead><tr><th>Cohort / piece in " + esc(stateName(chosen)) + "</th><th class='r'>Members</th><th class='r'>Modeled rating</th><th class='r'>Bonus pts</th><th class='r'>Rebate %</th><th class='r'>Benchmark bonus / yr</th></tr></thead><tbody>";
+      let totB = 0;
+      pieces.forEach(p => {
+        const isOpt = optd && p.u.cohort === "D";
+        const s = isOpt ? null : unitSim(p.u);
+        const pm = s && s[11] ? bonusAdvPM(c, chosen, s[11]) : bonusPM(c, chosen, r30);
+        const usd = p.n * 12 * pm; totB += usd;
+        bk += "<tr><td>" + COH[p.u.cohort] + (isOpt ? " (opted out)" : "") + "</td><td class='r'>" + num(p.n) + "</td><td class='r'>" + (isOpt ? stars(r30) + " (Stars)" : s ? (s[10] != null ? s[10].toFixed(1) + " dia" : "Fixed +3.5") : "—") + "</td><td class='r'>" + (s ? s[1].toFixed(1) : (qPoints(r30) ?? "—")) + "</td><td class='r'>" + (s ? Math.round(s[4]) + "%" : (r30 == null ? "—" : rebateOf(r30) + "%")) + "</td><td class='r'>" + money(usd) + "</td></tr>";
+      });
+      const outMem = Math.max(0, mem - inModel);
+      if (outMem > 0) {
+        const outUsd = Math.max(0, advDollars - totB);
+        bk += "<tr class='muted'><td>Outside model (other states / ineligible plans)</td><td class='r'>" + num(outMem) + "</td><td class='r'>" + stars(r30) + " (2030 Stars)</td><td class='r'>" + (qPoints(r30) ?? "—") + "</td><td class='r'>" + (r30 == null ? "—" : rebateOf(r30) + "%") + "</td><td class='r'>" + money(outUsd) + "</td></tr>";
+      }
+      bk += "<tr><td><b>Reconciled contract total</b></td><td class='r'><b>" + num(mem) + "</b></td><td></td><td></td><td></td><td class='r'><b>" + money(advDollars) + "</b></td></tr></tbody></table></div>";
+      html += bk;
+    }
+    if (showReb) html += "<p class='muted small'>Benchmark bonus adjustments and estimated rebates are shown separately (rebates already capture 50%–70% of benchmark increases). Both use CMS CY2027 county rates (Risk2027.csv, capped at each county’s Pre-ACA cap, risk score 1.0), with double-bonus included in Star Ratings and eliminated in ADVaNCE MA (§ 516.600(j)(2)). Rebate rows hold bids fixed at " + fmtBid(state.bidRatio) + " of the 2027 benchmark" + fn("bidratio") + ". <a href='#/diamond'>Adjust bid ratio on the Diamond Ratings tab</a>.</p>";
+    html += "<p class='muted small'>Under proposed § 516.200(b)–(c), ADVaNCE MA uses transitional QBP payments in CY 2029–2031; first Diamond-based payments begin in CY 2032. This contract’s eligible members in " + esc(stateName(chosen) || "the selected state") + " (" + num(inModel) + ") receive the parent-cohort’s simulated CY 2032 ADVaNCE terms; all other members remain on 2030 Star Ratings. The parent’s state totals are on the <a href='#/diamond" + (chosen ? "?state=" + chosen : "") + "'>Diamond Ratings</a> tab.</p>";
+    rows.forEach((r, i) => csv.push([r[0], r[1], r[2], rebateOf(r[1]), r[2] == null ? "" : Math.round(bonusYrs[i])]));
+    if (chosen) csv.push(["CY2032 ADVaNCE if " + chosen + " is picked", su ? su[10] : "", su ? su[1] : "", su ? su[4] : "", advDollars == null ? "" : Math.round(advDollars)]);
     return html + csvBtn(downloadName(c.id + "-bonus"), csv);
   }
 
@@ -1048,6 +1117,7 @@
     let html = "<div class='tw'><table><thead><tr><th></th><th class='r'>2027 model</th><th class='r'>2029 projection" + fn("proj") + "</th><th class='r'>2030 projection</th></tr></thead><tbody>";
     html += "<tr><td>Weighted average of measure stars</td>" + cols.map(([, fit]) => cell(fit, x => x.mean.toFixed(2))).join("") + "</tr>";
     html += "<tr><td>Reward factor" + fn("rf") + "</td><td class='r'>" + (f.y27 ? "+" + f.y27.rf.toFixed(1) : "—") + "</td><td class='r'>" + (f.y29 ? "+" + f.y29.rf.toFixed(1) : "—") + "</td><td class='r'>none</td></tr>";
+    html += "<tr><td>CAI (2027 Table 12, FAC " + esc(c.fac || "—") + ")</td>" + cols.map(([, fit]) => cell(fit, x => x.cai != null ? (x.cai >= 0 ? "+" : "") + x.cai.toFixed(3) : "—")).join("") + "</tr>";
     html += "<tr><td>Score that counts</td>" + cols.map(([, fit]) => cell(fit, x => x.score.toFixed(2) + (x.held ? " *" : ""))).join("") + "</tr>";
     html += "<tr><td><b>Half-star rating</b></td>" + cols.map(([, fit]) => cell(fit, x => "<b>" + stars(x.rating) + "</b>")).join("") + "</tr>";
     html += "<tr><td>Cushion before it would fall a half star</td>" + cols.map(([, fit]) => cell(fit, x => "+" + (x.score - (x.rating - 0.25)).toFixed(2))).join("") + "</tr>";
@@ -1288,9 +1358,9 @@
       row("County members", cols, c => num(c.mem)),
       row("Oct enrollment", cols, c => num(c.enr)),
       row("Nov enrollment", cols, c => num(c.enr11)),
-      row("Illustrative 2027 bonus", cols, c => c.qbp ? money(dollars(c.mem || 0, qPoints(c.ov27) || 0)) : "Not an MA bonus"),
-      row("Illustrative 2030 bonus (projection)", cols, c => c.qbp && c.fit && c.fit.y30 ? money(dollars(c.mem || 0, qPoints(c.fit.y30.rating) || 0)) : "—"),
-      row("Est. rebate today (bid " + fmtBid(state.bidRatio) + ")", cols, c => c.scope === "local" && RT ? money(cReb(c, 27)) : "—"),
+      row("2027 benchmark bonus adj.", cols, c => c.qbp ? money(cBonus(c, 27)) : "Not an MA bonus"),
+      row("2030 benchmark bonus adj. (proj.)", cols, c => c.qbp && c.fit && c.fit.y30 ? money(cBonus(c, 30)) : "—"),
+      row("Est. rebate today (bid " + fmtBid(state.bidRatio) + ")", cols, c => (c.scope === "local" || c.scope === "pffs") && RT ? money(cReb(c, 27)) : "—"),
       row("Est. rebate 2030 (projection)", cols, c => c.scope === "local" && RT ? money(cReb(c, 30)) : "—"),
       row("HEDIS group", cols, c => { const v = domainStars(c, "HEDIS", 27); return v == null ? "—" : v.toFixed(2); }),
       row("CAHPS group", cols, c => { const v = domainStars(c, "CAHPS", 27); return v == null ? "—" : v.toFixed(2); }),
@@ -1400,25 +1470,22 @@
   }
 
   const LIMITS_STARS = [
+    ["Exploratory scenario, not an actuarial forecast", "This is an exploratory policy scenario using frozen 2027 CMS measure scores and cut points; real performance, bids, and cut points will change before 2030."],
     ["Contract level only", "CMS publishes measure scores and stars for whole contracts, never by plan (PBP){fn:pbp}, product, or state. Every projection here is a contract-level number."],
-    ["Frozen performance", "2027 measure results and cut points are held constant. Real results and cut points will move before 2030."],
-    ["14 of 15 measures", "MTM{fn:mtm} comprehensive medication review completion, the 15th proposed measure, is not in the public 2027 files and is left out."],
-    ["Model, not CMS", "The 2030 projection drops the reward factor{fn:rf} and keeps hold-harmless{fn:hh} only at 4.5 stars, as proposed. The categorical adjustment index is not re-estimated."],
-    ["Simplified dollars", "One flat $" + BENCH.toLocaleString() + " bonus benchmark{fn:illus}; no county benchmarks or double-bonus counties. The rebate estimate further down uses CMS county benchmarks and one adjustable bid ratio for every plan{fn:rebmethod}."],
+    ["14 of 15 measures (MTM sensitivity included)", "MTM{fn:mtm} comprehensive medication review completion (weight 1), the 15th proposed measure, is not in the public 2027 Star Ratings files. Default omits MTM; use the sensitivity toggle below to test MTM = 1★, 3★, or 5★."],
+    ["CAI carried forward", "The 2030 projection drops the reward factor{fn:rf}, applies published CMS 2027 Table 12 Overall CAI by FAC prior to the 4.5-star hold-harmless{fn:hh} check (§ 422.166(f)(2), (g)(1)(ii)), and does not re-estimate CAI on the 15-measure set."],
+    ["County-capped CY2027 benchmarks", "Benchmark bonus adjustments use CMS CY2027 county rates (Risk2027.csv, risk score 1.0) including current-law double-bonus counties and Pre-ACA statutory caps. Estimated rebates are shown separately under a fixed-bid scenario{fn:rebmethod}."],
     ["Proposed, not final", "<a href='" + RULE_URL + "'>" + RULE_CITE + "</a> is a proposed rule published November 25, 2026. Employer (EGWP) and D-SNP contracts stay in this view: they are still rated and still earn the quality bonus."]
   ];
   const LIMITS_DIAMOND = [
-    ["Contract-level scores only", "CMS publishes measure scores and stars only for whole contracts. Nobody outside CMS and the plan can see results by plan (PBP){fn:pbp}, by product, or by state."],
-    ["Multi-state contracts", "A contract that spans several states has one published score. The model applies it in every state, but Diamond Ratings rank organizations within each state, so true in-state performance could rank differently."],
-    ["Employer members", "Employer group (EGWP){fn:egwp} members are taken out of the enrollment weights, but their results are still inside the contract’s published scores and cannot be separated."],
-    ["D-SNP pieces", "When a contract mixes D-SNPs with other plans, the rule moves the D-SNPs to a new contract (§ 516.150(b)(2)). The model assumes that piece scores exactly like the parent contract. Real D-SNP results usually differ."],
-    ["Which states", "The 12 states stay random until CMS runs its single draw and publishes the list with the final rule. Figures here average 10,000 simulated draws."],
-    ["Medicaid opt-outs", "A state Medicaid agency may opt all of its D-SNPs out (§ 516.100(c)); CMS would announce opt-outs in October 2027. The default assumes none. Use the toggles below to test."],
-    ["Frozen performance", "2027 Star Ratings measure results are held constant. The first Diamond measurement year is 2029, and real performance will change."],
-    ["Relative scoring", "Diamond scores and in-state ranks depend on every other organization’s future results, not only your own."],
-    ["Missing 15th measure", "MTM{fn:mtm} comprehensive medication review completion is not in the public 2027 files, so the model scores 14 of 15 measures. The rescaling weights blood sugar control (C14) at 1, versus 3 in the proposed Star Ratings."],
-    ["Simplified dollars", "One flat $" + BENCH.toLocaleString() + " benchmark for bonus dollars{fn:illus}, with no county benchmarks or double-bonus counties. Rebate dollars are a separate estimate from CMS county benchmarks and one bid ratio for every plan; real bids vary by plan and are not public{fn:rebmethod}."],
-    ["Suppressed cells", "CMS blanks enrollment cells of 10 or fewer members, so small plans and counties are undercounted."],
+    ["Implementation timeline (CY 2029–2032)", "Under proposed § 516.200(b)–(c) and § 516.600(j)(2), model participation and double-bonus elimination start in CY 2029, transitional QBP payments continue in CY 2029–2031, first Diamond Ratings display in CY 2031 (MY 2029), and first Diamond-based payments begin in CY 2032. Dollar comparisons here show an illustrative CY 2032 Diamond scenario against proposed 2030 Star Ratings on frozen 2027 performance."],
+    ["Simulated 12 states (not yet selected)", "CMS has not announced the 12 mandatory states; they will be drawn from the 7 PCA strata (§ 516.100(e)(1)). The 5th–95th band reflects state-selection variability only across 10,000 simulated draws, not performance or bid uncertainty."],
+    ["QI measures (C29/D04) discrete-Star fallback", "CMS public measure files omit raw numeric scores for Health Plan QI (C29) and Drug Plan QI (D04). Together they carry 10 of 37 points (27.0% of 14-measure Diamond weight) and are mapped from 5 discrete star integers (0, 25, 50, 75, 100), creating coarser clustering than CMS’s continuous rescaling."],
+    ["Missing 15th measure & C14 weighting", "MTM{fn:mtm} CMR completion (weight 1) is omitted from public 2027 files, so 14 of 15 measures are scored (two units sit at the borderline of 6 non-improvement measures vs. 7 required with MTM under § 516.215(d)(1)). Controlling High Blood Pressure (C14, updated to BPC-E) is weighted at 1 for its first year in CY 2031 Diamond Ratings (reverting to 3 in CY 2032+), versus 3 in proposed 2030 Star Ratings."],
+    ["County-capped CY2027 benchmarks & fixed bids", "Benchmark bonus adjustments use CMS CY2027 county rates (Risk2027.csv, risk score 1.0), capped at each county’s Pre-ACA cap before enrollment weighting, with double-bonus in Star Ratings and eliminated in ADVaNCE MA (§ 516.600(j)(2)). Estimated rebates are shown separately under a fixed-bid scenario{fn:rebmethod}."],
+    ["2-org close-score drafting anomaly", "Proposed § 516.230(c)(2)(iii) awards a 60% rebate to two-organization state-cohorts within 0.2 Diamonds when at/above or straddling cohort average, versus 65% when both are below average. Stars Desk implements the proposed regulatory text verbatim."],
+    ["Contract-level scores, mixed D-SNP splits & unrated contracts", "CMS publishes scores only at the contract level, applied across states and split D-SNP pieces (§ 516.150(b)(2)). Eligible unrated Local CCP/PFFS contracts are pooled with their parent’s state-cohort or entered as standalone +3.5 pts / 65% participants (§ 516.230(b)(4)/(c)(4))."],
+    ["Medicaid opt-outs & suppressed cells", "State Medicaid agencies may opt all D-SNPs out (§ 516.100(c)) or request delayed participation (§ 516.100(c)(7)); use the toggles below to test opt-outs. CMS enrollment files suppress cells of 10 or fewer members for privacy."],
     ["Enrollment timing", "Cohort shares come from December 2026 plan-level enrollment, applied to October 2026 county members. 2029 plan offerings are unknown. A contract with employer plans but no individual plans in the CY2027 landscape is treated as employer-only."],
     ["Local MA only", "Regional PPOs are ineligible by rule. The four rated PFFS contracts and Section 1876 cost plans stay out of the dollar totals, as elsewhere on this site."],
     ["Proposed, not final", "<a href='" + RULE_URL + "'>" + RULE_CITE + "</a> is a proposed rule published November 25, 2026. Eligibility, cohorts, scoring, and payment can all change in the final rule."],
@@ -1440,24 +1507,38 @@
   }
 
   function renderStars() {
-    const today = S.meta.national.today, p30 = S.meta.national.p30;
+    const today = S.meta.national.today;
+    const p30 = state.mtm === "omit" ? S.meta.national.p30 : (S.meta.national.p30 + local.reduce((t, c) => {
+      if (!c.fit || !c.fit.y30) return t;
+      const bCur = cBonus(c, 30);
+      const sv = state.mtm; state.mtm = "omit";
+      const bDef = cBonus(c, 30);
+      state.mtm = sv;
+      return t + (bCur - bDef);
+    }, 0));
     const q = nationalQuality();
     const M = STARS_METRICS[state.starsMetric] || STARS_METRICS.p30;
     const list = Object.values(S.states).slice();
     const keyFn = { state: r => r.name, mem: r => r.mem, d27: r => r.d27, c30: r => chg(r.d30, r.d27) == null ? 9 : chg(r.d30, r.d27), m4: r => r.m4b }[state.ruleSort.k] || (r => r.mem);
     list.sort((a, b) => { const x = keyFn(a), y = keyFn(b); return (x > y ? 1 : x < y ? -1 : 0) * state.ruleSort.d; });
-    const csv = [["State", "Members", "Bonus today", "Bonus 2030 projection", "Change", "Share 4+ today", "Share 4+ in 2030"]];
+    const csv = [["State", "Members", "Benchmark bonus today", "Benchmark bonus 2030 proj.", "Change", "Share 4+ today", "Share 4+ in 2030"]];
     list.forEach(r => csv.push([r.name, r.mem, r.d27, r.d30, chg(r.d30, r.d27), r.m4, r.m4b]));
-    const losers = local.filter(c => c.ov27 >= 4 && c.fit && c.fit.y30 && c.fit.y30.rating < 4).sort((a, b) => (b.mem || 0) - (a.mem || 0));
-    const gainers = local.filter(c => c.ov27 < 4 && c.fit && c.fit.y30 && c.fit.y30.rating >= 4);
-    const lcsv = [["Contract", "Name", "Parent", "County members", "2027", "2030 projection", "Bonus today", "Bonus 2030", "Diamond eligibility"]];
-    losers.forEach(c => lcsv.push([c.id, c.name, c.parent, c.mem, c.ov27, c.fit.y30.rating, Math.round(dollars(c.mem || 0, 5)), 0, dClass(c.id).label]));
+    const losers = local.filter(c => { const r = r30Of(c); return c.ov27 >= 4 && r != null && r < 4; }).sort((a, b) => (b.mem || 0) - (a.mem || 0));
+    const gainers = local.filter(c => { const r = r30Of(c); return c.ov27 < 4 && r != null && r >= 4; });
+    const lcsv = [["Contract", "Name", "Parent", "County members", "2027", "2030 projection", "Benchmark bonus today", "Benchmark bonus 2030", "Diamond eligibility"]];
+    losers.forEach(c => lcsv.push([c.id, c.name, c.parent, c.mem, c.ov27, r30Of(c), Math.round(cBonus(c, 27)), 0, dClass(c.id).label]));
     const drop = chg(p30, today);
+    const ria = S.meta && S.meta.riaCheck;
+    const mtmOpts = [["omit", "Omit MTM (14 measures, default)"], ["1", "Assume MTM = 1★"], ["3", "Assume MTM = 3★"], ["5", "Assume MTM = 5★"]];
+    const mtmBar = '<div class="card mt"><div class="cl"><span><b>15th measure (MTM CMR, weight 1) sensitivity</b></span><div class="toggle" role="group" aria-label="MTM CMR sensitivity">' +
+      mtmOpts.map(([k, lbl]) => '<button type="button" data-mtm="' + k + '" class="' + (state.mtm === k ? "on" : "") + '" aria-pressed="' + (state.mtm === k) + '">' + lbl + "</button>").join("") +
+      "</div></div>" + (ria ? "<p class='muted small mt-s'>CMS RIA sanity check (all " + ria.ratedContracts + " rated contracts, default 14 measures with 2027 Table 12 CAI): <b>" + ria.dropPct + "%</b> drop a half-star or more (CMS RIA ~58%) and <b>" + ria.loseQbpPctOfAll + "%</b> lose QBP (CMS RIA ~20%).</p>" : "") + "</div>";
     main.innerHTML =
-      "<div class='kicker'>Proposed Star Ratings · CY2028 proposed rule</div>" +
-      "<h1>The proposed 2030 Star Ratings would cut quality-bonus dollars by about " + Math.abs(Math.round(drop * 100)) + "%</h1>" +
-      "<p class='lede'>A projection of the Star Rating changes in <a href='" + RULE_URL + "'>" + RULE_CITE + "</a>: 15 measures with new weights, no reward factor" + fn("rf") + ", and hold-harmless" + fn("hh") + " only at 4.5 stars and above. 2027 measure results are held constant and every contract stays in, including employer-group (EGWP)" + fn("egwp") + " and D-SNP" + fn("snp") + " contracts, which are still rated and still earn the quality bonus. The separate ADVaNCE MA" + fn("advance") + " Diamond model is on the <a href='#/diamond'>Diamond Ratings</a> tab.</p>" +
-      limitsPanel("What this projection can’t see", LIMITS_STARS) +
+      "<div class='kicker'>Proposed Star Ratings · CY2028 proposed rule (exploratory scenario)</div>" +
+      "<h1>Under frozen 2027 performance, proposed 2030 Star Ratings reduce benchmark bonus adjustments by about " + Math.abs(Math.round(drop * 100)) + "%</h1>" +
+      "<p class='lede'>An exploratory scenario of the Star Rating changes in <a href='" + RULE_URL + "'>" + RULE_CITE + "</a>: 15 measures with new weights, no reward factor" + fn("rf") + ", published 2027 Table 12 CAI carried forward, and hold-harmless" + fn("hh") + " only at 4.5 stars and above. 2027 measure results are held constant and every contract stays in, including employer-group (EGWP)" + fn("egwp") + " and D-SNP" + fn("snp") + " contracts. The separate ADVaNCE MA" + fn("advance") + " Diamond model (first Diamond payments in CY 2032) is on the <a href='#/diamond'>Diamond Ratings</a> tab.</p>" +
+      limitsPanel("What this scenario can’t see", LIMITS_STARS) +
+      mtmBar +
       '<div class="kpis">' +
       kpi("Quality bonus today" + fn("qbp"), moneyFull(today), "2027 Star Ratings · local MA · illustrative" + fn("illus")) +
       kpi("Proposed 2030 Star Ratings", moneyFull(p30), "<span class='neg'>" + fmtChg(drop) + "</span> vs today") +
@@ -1468,7 +1549,7 @@
       barRow("Today, 2027 Star Ratings", today, null, "var(--navy)", "100%") +
       barRow("2030 projection, proposed Star Ratings", p30, drop, "var(--accent)", Math.max(0, Math.min(100, 100 * p30 / today)).toFixed(1) + "%") +
       '<div class="facts"><span>Members in 4.5-star plans <b>' + pct(q.m45) + " → " + pct(q.m45b) + "</b></span><span><b>" + (q.mem / 1e6).toFixed(2) + " million</b> county-reported members</span></div>" +
-      srcLine("CMS 2027 Star Ratings data tables; CMS October 2026 county enrollment; Stars Desk projection at $" + BENCH.toLocaleString() + " PMPM" + fn("pmpm") + ".") + "</div>" +
+      srcLine("Official CMS 2027 Star Ratings &amp; Table 12 CAI; CMS CY2027 county benchmarks (Risk2027.csv, risk score 1.0); modeled 2030 scenario.") + "</div>" +
       '<div class="card">' + measureSetTable() + srcLine("Proposed weights from " + RULE_CITE + "; 2027 weights from the CMS 2027 Star Ratings technical notes.") + "</div></div>" +
       '<div class="sect"><div class="kicker">By state</div><h2>Where the proposed Star Ratings bite hardest</h2></div>' +
       '<div class="grid-2"><div class="card"><div class="mh"><label class="inline">Map shows <select id="sm">' + Object.entries(STARS_METRICS).map(([k, m]) => '<option value="' + k + '">' + esc(m.label) + "</option>").join("") + '</select></label><span class="muted small">Select a state</span></div>' + stateMap(state.starsMetric, M, M.label) + ruleLegend(state.starsMetric) + srcLine("Local MA only; regional PPO, PFFS and cost plans are excluded from dollar totals.") + "</div>" +
@@ -1481,7 +1562,7 @@
       starsParentSection() +
       '<div class="card mt"><div class="mh"><div><div class="kicker">Contracts</div><h3>' + losers.length + " local contracts at 4 stars or higher today would fall below 4 in the 2030 projection</h3></div>" + csvBtn(downloadName("stars-losing-4"), lcsv) + "</div>" +
       "<div class='tw' style='max-height:460px'><table><thead><tr><th>Contract</th><th>Plan</th><th class='r'>Members</th><th class='r'>2027 → 2030</th><th class='r'>Bonus today</th><th>Diamond eligibility</th></tr></thead><tbody>" +
-      losers.slice(0, 40).map(c => "<tr><td><a href='#/contract/" + c.id + "'>" + c.id + "</a></td><td>" + esc(c.name) + "<div class='muted'>" + esc(c.parent) + "</div></td><td class='r'>" + num(c.mem) + "</td><td class='r'>" + stars(c.ov27) + " → <b>" + stars(c.fit.y30.rating) + "</b></td><td class='r'>" + money(dollars(c.mem || 0, 5)) + "</td><td>" + classPill(c.id) + "</td></tr>").join("") +
+      losers.slice(0, 40).map(c => "<tr><td><a href='#/contract/" + c.id + "'>" + c.id + "</a></td><td>" + esc(c.name) + "<div class='muted'>" + esc(c.parent) + "</div></td><td class='r'>" + num(c.mem) + "</td><td class='r'>" + stars(c.ov27) + " → <b>" + stars(r30Of(c)) + "</b></td><td class='r'>" + money(cBonus(c, 27)) + "</td><td>" + classPill(c.id) + "</td></tr>").join("") +
       "</tbody></table></div>" + (losers.length > 40 ? "<p class='muted small'>Largest 40 by members. The CSV has all " + losers.length + ".</p>" : "") + srcLine("CMS 2027 Star Ratings data tables; Stars Desk 2030 projection. Diamond eligibility from CMS December 2026 plan-level enrollment and the CY2027 landscape.") + "</div>";
 
     const sm = document.getElementById("sm");
@@ -1500,6 +1581,7 @@
       if (!s) return "";
       return "<b>" + esc(s.name) + "</b><br>Today " + money(s.d27) + "<br>2030 projection " + money(s.d30) + " " + fmtChg(chg(s.d30, s.d27)) + "<br><span class='muted'>4-star share " + pct(s.m4) + " → " + pct(s.m4b) + "</span>";
     });
+    main.querySelectorAll("[data-mtm]").forEach(b => b.addEventListener("click", () => { state.mtm = b.dataset.mtm; render(true); }));
     bindCsv(main);
   }
   function starsParentSection() {
@@ -1511,7 +1593,7 @@
     rows.forEach(u => csv.push([u.parent, u.ids.join(" "), u.mem, u.s27, u.s30, u.d27, u.d30, Math.round(psReb(u.parent, ab, 27)), Math.round(psReb(u.parent, ab, 30)), state.bidRatio]));
     return '<div class="card mt" id="spar"><div class="mh"><div><div class="kicker">Parent organizations · ' + esc(st.name) + '</div><h3>' + rows.length + " parent organizations: quality bonus " + money(st.d27) + " today → " + money(st.d30) + " under the proposed Star Ratings</h3>" + dvCaption() + "</div>" + csvBtn(downloadName("stars-" + ab), csv) + "</div>" +
       "<div class='tw' style='max-height:480px'><table><thead><tr><th>Parent organization</th><th class='r'>Members</th><th class='r'>Stars today → 2030" + fn("mw") + "</th><th class='r'>Today</th><th class='r'>2030 projection" + fn("proj") + "</th></tr></thead><tbody>" +
-      rows.map(u => { const a = psReb(u.parent, ab, 27), b = psReb(u.parent, ab, 30), X27 = dv(u.d27, a), X30 = dv(u.d30, b); return "<tr><td><b>" + esc(u.parent) + "</b><div class='muted'>" + u.ids.map(id => "<a href='#/contract/" + id + "'>" + id + "</a>").join(", ") + "</div></td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td><td class='r'>" + money(X27) + "</td><td class='r'>" + money(X30) + " <span class='" + clsChg(X30 - X27) + "'>" + fmtChg(chg(X30, X27)) + "</span></td></tr>"; }).join("") +
+      rows.map(u => { const a = psReb(u.parent, ab, 27), b = psReb(u.parent, ab, 30), X27 = dv(u.d27, a), X30 = dv(u.d30, b); return "<tr><td><b>" + esc(u.parent) + "</b><div class='muted'>" + u.ids.map(id => "<a href='#/contract/" + id + "'>" + id + "</a>").join(", ") + "</div></td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + (u.s27 != null ? u.s27.toFixed(2) : "—") + " → " + (u.s30 != null ? u.s30.toFixed(2) : "—") + "</td><td class='r'>" + money(X27) + "</td><td class='r'>" + money(X30) + " <span class='" + clsChg(X30 - X27) + "'>" + fmtChg(chg(X30, X27)) + "</span></td></tr>"; }).join("") +
       "</tbody></table></div><p class='muted small'>Stars are member-weighted across each parent’s local contracts in the state, including employer-group and D-SNP contracts. <a href='#/diamond?state=" + ab + "'>See " + esc(st.name) + " under the ADVaNCE Diamond model →</a></p></div>";
   }
 
@@ -1543,7 +1625,7 @@
       mem += w;
       if (c.ov27 >= 4) { m4 += w; c4++; }
       if (c.ov27 >= 4.5) m45 += w;
-      const r = c.fit && c.fit.y30 && c.fit.y30.rating;
+      const r = r30Of(c);
       if (r != null && r >= 4) { m4b += w; c4b++; }
       if (r != null && r >= 4.5) m45b += w;
     });
@@ -1560,11 +1642,17 @@
     const draws = (state.simRun ? state.simRun.N : DM.meta.draws).toLocaleString();
     const opt = state.optOut;
     const stale = opt.length && (!state.simRun || JSON.stringify(state.simRun.optOut || []) !== JSON.stringify(opt.slice().sort()));
-    const scenario = state.pick.length === 12 ? SIMULATE(DSD, 1, 1, null, state.pick.slice(), { optOut: opt }) : null;
+    const scenario = state.pick.length === 12 ? SIMULATE(DSD, { N: 1, seed: state.simSeed || 1, fixedStates: state.pick.slice(), optOut: opt }) : null;
+    const expIn12 = DU.reduce((t, u) => {
+      if (u.cohort === "D" && opt.indexOf(u.st) >= 0) return t;
+      const stInfo = S.states[u.st];
+      const p = scenario ? (state.pick.indexOf(u.st) >= 0 ? 1 : 0) : (stInfo && stInfo.eligible ? stInfo.pick[0] / stInfo.pick[1] : 0);
+      return t + u.mem * p;
+    }, 0);
     const bars =
-      barRow("Today, 2027 Star Ratings", today, null, "var(--navy)", "100%") +
-      barRow("2030 Star Ratings, no state picked", p30, chg(p30, today), "var(--slate)", (100 * p30 / today).toFixed(1) + "%") +
-      barRow("2030 with 12 random states in ADVaNCE MA", mean, chg(mean, today), "var(--accent)", Math.max(0, Math.min(100, 100 * mean / today)).toFixed(1) + "%", nat.p5, nat.p95, today);
+      barRow("Today, 2027 Star Ratings (baseline)", today, null, "var(--navy)", "100%") +
+      barRow("Proposed 2030 Star Ratings counterfactual (no ADVaNCE)", p30, chg(p30, today), "var(--slate)", (100 * p30 / today).toFixed(1) + "%") +
+      barRow("Illustrative CY2032 ADVaNCE scenario (12 simulated states)", mean, chg(mean, today), "var(--accent)", Math.max(0, Math.min(100, 100 * mean / today)).toFixed(1) + "%", nat.p5, nat.p95, today);
     const groups = S.meta.groups.map(([g, sts, k]) => {
       const n = sts.filter(s => state.pick.indexOf(s) >= 0).length;
       return '<div class="pickgrp"><span class="pg-h"><b>Group ' + g + "</b> <span class='muted'>pick " + k + (n ? " · " + n + " picked" : "") + "</span></span><span>" +
@@ -1604,16 +1692,17 @@
     const hist = histogram(nat);
 
     main.innerHTML =
-      "<div class='kicker'>Diamond Ratings · ADVaNCE MA model simulation</div>" +
-      "<h1>ADVaNCE MA would pay about " + money(Math.abs(mean - p30)) + " a year " + (mean >= p30 ? "more" : "less") + " than the proposed 2030 Star Ratings alone, by paying on in-state rank in 12 random states</h1>" +
-      "<p class='lede'>The proposed ADVaNCE MA model" + fn("advance") + " (<a href='" + RULE_URL + "'>" + RULE_CITE + "</a>, 42 CFR part 516) would replace Star Ratings payments in 12 randomly selected states" + fn("picked") + " with Diamond Ratings" + fn("diamond") + ". Each parent organization is scored within each state and within its cohort" + fn("cohort") + ", General Enrollment or D-SNP" + fn("snp") + " (§ 516.5 “Cohort”; preamble section VIII.F.3.a), and paid on its rank. Employer group (EGWP)" + fn("egwp") + ", I-SNP, MSA, and regional PPO" + fn("types") + " plans are ineligible (§ 516.100(b)(2)) and stay on Star Ratings. The first Diamond measurement year would be 2029.</p>" +
-      limitsPanel("What no one can see from public data", LIMITS_DIAMOND) +
+      "<div class='kicker'>Diamond Ratings · Illustrative CY2032 ADVaNCE MA scenario (12 simulated states)</div>" +
+      "<h1>Illustrative CY2032 Diamond scenario shifts benchmark bonus adjustments by about " + (mean >= p30 ? "+" : "−") + money(Math.abs(mean - p30)) + "/yr vs. proposed 2030 Star Ratings</h1>" +
+      "<p class='lede'>Under <a href='" + RULE_URL + "'>" + RULE_CITE + "</a> (proposed 42 CFR part 516), ADVaNCE MA" + fn("advance") + " participation and double-bonus elimination begin in <b>CY 2029</b>, transitional QBP payments continue in <b>CY 2029–2031</b>, first Diamond Ratings display in <b>CY 2031</b> (MY 2029), and first Diamond-based payments begin in <b>CY 2032</b> (§ 516.200(b)–(c)). In 12 simulated states" + fn("picked") + " (CMS has not announced the states), each parent organization is scored within its state and cohort" + fn("cohort") + " (General Enrollment or D-SNP" + fn("snp") + ") and paid on relative Diamond score distance from the state-cohort min/max (3+ orgs). EGWP" + fn("egwp") + ", I-SNP, MSA, and regional PPO" + fn("types") + " plans remain on Star Ratings (§ 516.100(b)(2)).</p>" +
+      limitsPanel("Methodology limits &amp; disclosures", LIMITS_DIAMOND) +
       (stale || state.simBusy ? '<div class="note status" role="status">' + (state.simBusy ? "Re-running 10,000 draws with " + opt.length + " D-SNP opt-out" + (opt.length === 1 ? "" : "s") + "… figures below update when it finishes." : "Opt-outs changed. Figures below are from the previous run.") + '<div class="prog" id="prog"><div></div></div></div>' : "") +
       '<div class="kpis">' +
-      kpi("Quality bonus today" + fn("qbp"), moneyFull(today), "2027 Star Ratings · local MA · illustrative" + fn("illus")) +
-      kpi("2030 Star Ratings, no state picked", moneyFull(p30), "<span class='neg'>" + fmtChg(chg(p30, today)) + "</span> vs today") +
-      kpi("With ADVaNCE in 12 states" + fn("picked"), moneyFull(mean), "90% of draws " + money(nat.p5) + "–" + money(nat.p95)) +
-      kpi("Members in the model", pct((sm.G + sm.D) / totMem), (sm.G / 1e6).toFixed(1) + "M General · " + (sm.D / 1e6).toFixed(1) + "M D-SNP · " + (sm.X / 1e6).toFixed(1) + "M outside") +
+      kpi("Benchmark bonus today" + fn("qbp"), moneyFull(today), "2027 Star Ratings · CY2027 county rates" + fn("illus")) +
+      kpi("Proposed 2030 Star Ratings counterfactual", moneyFull(p30), "<span class='neg'>" + fmtChg(chg(p30, today)) + "</span> vs today · no ADVaNCE") +
+      kpi("Illustrative CY2032 ADVaNCE (12 states)" + fn("picked"), moneyFull(mean), "State-selection variability only: 5th–95th " + money(nat.p5) + "–" + money(nat.p95)) +
+      kpi("Potentially eligible nationally", pct((sm.G + sm.D) / totMem), (sm.G / 1e6).toFixed(1) + "M General · " + (sm.D / 1e6).toFixed(1) + "M D-SNP · " + (sm.X / 1e6).toFixed(1) + "M outside") +
+      kpi(scenario ? "In your 12 selected states" : "Expected in 12 selected states", pct(expIn12 / totMem), (expIn12 / 1e6).toFixed(2) + "M members" + (opt.length ? " · " + opt.length + " D-SNP opt-out" + (opt.length === 1 ? "" : "s") : " · no D-SNP opt-outs")) +
       "</div>" +
       '<div class="grid-2 mt"><div class="card"><div class="kicker">National quality bonus</div><h3>Which states are drawn has little effect on the national total</h3>' + bars + hist +
       "<p class='muted small'>There are " + S.meta.combos.toLocaleString() + " ways to pick 2 states from each of groups 1–5 and 1 from each of groups 6–7" + fn("groups") + " (§ 516.100(e)(1)). In " + draws + " draws the national bonus ran from " + money(nat.min) + " to " + money(nat.max) + "; 90% fell between " + money(nat.p5) + " and " + money(nat.p95) + ".</p>" +
@@ -1660,7 +1749,7 @@
       const g = S.meta.groups.find(x => x[1].indexOf(s) >= 0);
       if (state.pick.indexOf(s) >= 0) state.pick = state.pick.filter(x => x !== s);
       else if (state.pick.filter(x => g[1].indexOf(x) >= 0).length < g[2]) state.pick.push(s);
-      render(false);
+      render(true);
     }));
     main.querySelectorAll("[data-oo]").forEach(b => b.addEventListener("click", () => {
       const s = b.dataset.oo;
@@ -1676,7 +1765,7 @@
       });
       render(false);
     });
-    document.getElementById("pclr").addEventListener("click", () => { state.pick = []; render(false); });
+    document.getElementById("pclr").addEventListener("click", () => { state.pick = []; render(true); });
     document.getElementById("simgo").addEventListener("click", () => runSim(main.querySelector("input[name=simseed]:checked").value === "new"));
     bindStateMap(main.querySelector("svg.map"), ab => {
       const s = S.states[ab];
@@ -1712,7 +1801,7 @@
       const s = scen ? (scen.units[u.i] || scen.units[String(u.i)] || null) : unitSim(u);
       const out = u.cohort === "D" && opt;
       const idl = u.ids.map(([id, n, sp]) => "<a href='#/contract/" + id + "'>" + id + "</a>" + (sp ? "<sup title='D-SNP piece split from a mixed contract; new contract number under § 516.150(b)(2); assumed to score like the parent contract'>split</sup>" + fn("split") : "") + " <span class='muted'>(" + num(n) + ")</span>").join(", ");
-      html += "<tr><td><b>" + COH[u.cohort] + "</b>" + (out ? "<div class='muted'>Opted out; stays on Star Ratings</div>" : !u.elig ? "<div class='muted'>Low enrollment or too few measures: fixed +3.5 points, 65% rebate</div>" : "") + "</td><td>" + idl + "</td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td><td class='r'>" + (!out && s && s[10] != null ? s[10].toFixed(2) : "—") + "</td><td class='r'>" + (!out && s && s[8] != null ? (s[8] === s[9] ? s[8] : s[8] + "–" + s[9]) : "—") + "</td><td class='r'>" + (out ? u.q30.toFixed(1) : s ? s[1].toFixed(1) + (s[2] !== s[3] ? " <span class='muted'>(" + s[2].toFixed(1) + "–" + s[3].toFixed(1) + ")</span>" : "") : "—") + "</td><td class='r'>" + (out ? "—" : s ? Math.round(s[4]) + "%" : "—") + "</td><td class='r'><b>" + money(out ? u.d30 : s ? s[5] : null) + "</b></td></tr>";
+      html += "<tr><td><b>" + COH[u.cohort] + "</b>" + (out ? "<div class='muted'>Opted out; stays on Star Ratings</div>" : !u.elig ? "<div class='muted'>Low enrollment or too few measures: fixed +3.5 points, 65% rebate</div>" : "") + "</td><td>" + idl + "</td><td class='r'>" + num(u.mem) + "</td><td class='r'>" + (u.s27 != null ? u.s27.toFixed(2) : "—") + " → " + (u.s30 != null ? u.s30.toFixed(2) : "—") + "</td><td class='r'>" + (!out && s && s[10] != null ? s[10].toFixed(2) : "—") + "</td><td class='r'>" + (!out && s && s[8] != null ? (s[8] === s[9] ? s[8] : s[8] + "–" + s[9]) : "—") + "</td><td class='r'>" + (out ? u.q30.toFixed(1) : s ? s[1].toFixed(1) + (s[2] !== s[3] ? " <span class='muted'>(" + s[2].toFixed(1) + "–" + s[3].toFixed(1) + ")</span>" : "") : "—") + "</td><td class='r'>" + (out ? "—" : s ? Math.round(s[4]) + "%" : "—") + "</td><td class='r'><b>" + money(out ? u.d30 : s ? s[5] : null) + "</b></td></tr>";
     });
     const r = DREST[key];
     if (r && r.mem > 0) {
@@ -1747,24 +1836,33 @@
         n++;
         const rank = (lastDia != null && Math.abs(r.dia - lastDia) < 1e-9) ? lastRank : n;
         lastDia = r.dia; lastRank = rank;
+        r.rank = rank;
         rk = "<b>" + rank + "</b>";
+      } else {
+        r.rank = null;
       }
       const u = r.u, s = r.s;
-      const idl = u.ids.map(([id, m, sp]) => "<a href='#/contract/" + id + "'>" + id + "</a>" + (sp ? "<sup title='D-SNP piece split from a mixed contract; new contract number under § 516.150(b)(2); assumed to score like the parent contract'>split</sup>" + fn("split") : "") + " <span class='muted'>(" + num(m) + ")</span>").join(", ");
-      const note = r.out ? "<div class='muted'>Opted out" + fn("optout") + "; stays on Star Ratings</div>" : !u.elig ? "<div class='muted'>Low enrollment" + fn("lowenr") + " or too few measures: not ranked; fixed +3.5 points</div>" : "";
+      const idl = u.ids.map(([id, m, sp, unr]) => (byId[id] ? "<a href='#/contract/" + id + "'>" + id + "</a>" : "<span>" + esc(id) + "</span>") + (sp ? "<sup title='D-SNP piece split from a mixed contract; new contract number under § 516.150(b)(2); assumed to score like the parent contract'>split</sup>" + fn("split") : "") + (unr ? "<sup title='Unrated contract in Dec 2026 CPSC'>unrated</sup>" : "") + " <span class='muted'>(" + num(m) + ")</span>").join(", ");
+      const statusMsg = u.status === "unrated" ? "Unrated / new entrant (§ 516.230(b)(4)/(c)(4)): fixed +3.5 pts / 65% rebate"
+        : u.status === "insufficient_measures" ? "Insufficient measures (<6 non-improvement): fixed +3.5 pts / 65% rebate"
+        : "Low enrollment (<500)" + fn("lowenr") + ": not ranked; fixed +3.5 pts / 65% rebate";
+      const note = r.out ? "<div class='muted'>Opted out" + fn("optout") + "; stays on Star Ratings</div>"
+        : !u.elig ? "<div class='muted'>" + statusMsg + "</div>"
+        : u.borderlineMtm ? "<div class='muted'>Borderline: 6 of 12 non-improvement measures (7 required with MTM under § 516.215(d)(1))</div>"
+        : "";
       const range = r.scored && s[8] != null ? (s[8] === s[9] ? String(s[8]) : s[8] + "–" + s[9]) : "—";
       const adv = r.out ? u.d30 : s ? s[5] : u.d30;
       const D27 = dv(u.d27, r.rb27), D30 = dv(u.d30, r.rb30), DA = dv(adv, r.rbA);
       const rsh = state.dollarView !== "bonus" ? "<td class='r small nw'>" + Math.round(u.r27) + " → " + Math.round(u.r30) + " → " + (r.out || !s ? Math.round(u.r30) : Math.round(s[4])) + "%</td>" : "";
       return "<tr><td class='r rankcell'>" + rk + "</td><td><b>" + esc(u.parent) + "</b> " + note + "<div class='muted'>" + idl + " · <a href='#' data-goparent='" + esc(u.parent.trim()) + "'>all states</a></div></td><td class='r'>" + num(u.mem) + "</td>" +
         "<td class='r'>" + (r.scored ? "<b>" + s[10].toFixed(2) + "</b>" : "—") + "</td><td class='r'>" + (r.scored && s && s[12] != null ? s[12].toFixed(2) : "—") + "</td><td class='r'>" + (here ? range : range) + "</td>" +
-        "<td class='r'>" + (r.out ? u.q30.toFixed(1) : s ? s[1].toFixed(1) + (s[2] !== s[3] ? " <span class='muted'>(" + s[2].toFixed(1) + "–" + s[3].toFixed(1) + ")</span>" : "") : "—") + "</td>" +
-        "<td class='r'>" + u.s27.toFixed(2) + " → " + u.s30.toFixed(2) + "</td>" + rsh + "<td class='r'>" + money(D27) + "</td><td class='r'>" + money(D30) + " <span class='" + clsChg(D30 - D27) + "'>" + fmtChg(chg(D30, D27)) + "</span></td>" +
+        "<td class='r'>" + (r.out ? (u.q30 != null ? u.q30.toFixed(1) : "3.5") : s ? s[1].toFixed(1) + (s[2] !== s[3] ? " <span class='muted'>(" + s[2].toFixed(1) + "–" + s[3].toFixed(1) + ")</span>" : "") : "—") + "</td>" +
+        "<td class='r'>" + (u.s27 != null ? (u.s27 != null ? u.s27.toFixed(2) : "—") : "—") + " → " + (u.s30 != null ? (u.s30 != null ? u.s30.toFixed(2) : "—") : "—") + "</td>" + rsh + "<td class='r'>" + money(D27) + "</td><td class='r'>" + money(D30) + " <span class='" + clsChg(D30 - D27) + "'>" + fmtChg(chg(D30, D27)) + "</span></td>" +
         "<td class='r'><b>" + money(DA) + "</b> <span class='" + clsChg(DA - D27) + "'>" + fmtChg(chg(DA, D27)) + "</span></td></tr>";
     }).join("");
     const label = cohort === "D" ? "D-SNP cohort" : "General Enrollment cohort";
     const csv = [["Rank", "Parent", "Members", "Diamond", "Overall score (/100)", "In-state rank across draws", "Points", "Stars today", "Stars 2030", "Bonus today", "Bonus 2030", "If picked", "Est. rebate today", "Est. rebate 2030", "Est. rebate if picked", "Bid ratio %"]];
-    rows.forEach((r, i) => csv.push([r.scored ? i + 1 : "", r.u.parent, r.u.mem, r.dia == null ? "" : r.dia, r.scored && r.s && r.s[12] != null ? r.s[12] : "", r.s && r.s[8] != null ? r.s[8] + "-" + r.s[9] : "", r.s ? r.s[1] : "", r.u.s27, r.u.s30, r.u.d27, r.u.d30, r.s ? Math.round(r.s[5]) : "", Math.round(r.rb27), Math.round(r.rb30), Math.round(r.rbA), state.bidRatio]));
+    rows.forEach(r => csv.push([r.scored ? r.rank : "", r.u.parent, r.u.mem, r.dia == null ? "" : r.dia, r.scored && r.s && r.s[12] != null ? r.s[12] : "", r.s && r.s[8] != null ? r.s[8] + "-" + r.s[9] : "", r.s ? r.s[1] : "", r.u.s27, r.u.s30, r.u.d27, r.u.d30, r.s ? Math.round(r.s[5]) : "", Math.round(r.rb27), Math.round(r.rb30), Math.round(r.rbA), state.bidRatio]));
     return '<div class="card mt"><div class="mh"><div><div class="kicker">' + label + '</div><h3>' + rows.length + " parent organizations, ranked by Diamond score</h3>" + dvCaption() + "</div>" + csvBtn(downloadName("diamond-" + ab + "-" + cohort), csv) + "</div>" +
       "<div class='tw'><table><thead><tr><th class='r'>Rank</th><th>Parent organization</th><th class='r'>Members</th><th class='r'>Diamond" + fn("diamond") + "</th><th class='r'>Overall score (/100)" + fn("ovscore") + "</th><th class='r'>Rank range across draws" + fn("rankrange") + "</th><th class='r'>Points (5th–95th)" + fn("points") + "</th><th class='r'>Stars today → 2030</th>" + (state.dollarView !== "bonus" ? "<th class='r'>Rebate share" + fn("rebshare") + "<div class='thsub'>today → 2030 → if picked</div></th>" : "") + "<th class='r'>Today</th><th class='r'>2030 Star Ratings</th><th class='r'>" + (here ? "Your scenario" : "If picked, average" + fn("ifpicked")) + "</th></tr></thead><tbody>" + body + "</tbody></table></div></div>";
   }
@@ -1844,8 +1942,9 @@
       state.simBusy = false;
       if (JSON.stringify(optOut) !== JSON.stringify(state.optOut)) { runSim(fresh); return; }
       state.simRun = res;
-      state.simLabel = (fresh ? "Your draw: 10,000 simulations, seed " + seed : "10,000 simulations, seed 2026") + (optOut.length ? ", D-SNP opt-outs: " + optOut.join(", ") : ", no D-SNP opt-outs");
-      if (state.view === "diamond") render(false);
+      state.simSeed = seed;
+      state.simLabel = (fresh ? "Your draw: 10,000 simulations, seed " + seed : "10,000 simulations, seed " + seed) + (optOut.length ? ", D-SNP opt-outs: " + optOut.join(", ") : ", no D-SNP opt-outs");
+      if (state.view === "diamond") render(true);
     };
     const tick = f => {
       const bar = document.querySelector("#prog > div");
@@ -1854,7 +1953,7 @@
       if (stat) stat.textContent = "Running… " + Math.round(100 * f) + "%";
     };
     try {
-      const src = SIMULATE.toString() + ";self.onmessage=e=>{const r=SIMULATE(e.data.SD,e.data.N,e.data.seed,(d,n)=>self.postMessage({p:d/n}),null,e.data.opts);self.postMessage({done:r})};";
+      const src = (SIMULATE.workerSource ? SIMULATE.workerSource() : SIMULATE.toString()) + ";self.onmessage=e=>{const r=SIMULATE(e.data.SD,{N:e.data.N,seed:e.data.seed,optOut:e.data.opts.optOut,progress:(d,n)=>self.postMessage({p:d/n})});self.postMessage({done:r})};";
       const worker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
       worker.onmessage = e => { if (e.data.done) { worker.terminate(); done(e.data.done); } else tick(e.data.p); };
       worker.onerror = () => { worker.terminate(); fallback(); };
@@ -1863,7 +1962,7 @@
     function fallback() {
       const stat = document.getElementById("simstat");
       if (stat) stat.textContent = "Running in the page. This browser blocked a background worker, so the page will pause for a few seconds.";
-      setTimeout(() => done(SIMULATE(DSD, 10000, seed, null, null, { optOut })), 60);
+      setTimeout(() => done(SIMULATE(DSD, { N: 10000, seed, optOut })), 60);
     }
   }
 
@@ -1961,8 +2060,9 @@
     if (state.view === "stars") {
       if (state.ruleState) q.set("state", state.ruleState);
       if (state.starsMetric !== "p30") q.set("metric", state.starsMetric);
+      if (state.mtm !== "omit") q.set("mtm", state.mtm);
       if (state.bidRatio !== BID_DEF) q.set("bid", state.bidRatio);
-      if (state.dollarView !== "total") q.set("dollars", state.dollarView);
+      if (state.dollarView !== "bonus") q.set("dollars", state.dollarView);
       return "#/stars" + (q.toString() ? "?" + q.toString() : "");
     }
     if (state.view === "diamond") {
@@ -1970,8 +2070,10 @@
       if (state.diaMetric !== "adv") q.set("metric", state.diaMetric);
       if (state.diaParent) q.set("parent", state.diaParent);
       if (state.optOut.length) q.set("optout", state.optOut.join(","));
+      if (state.pick.length) q.set("pick", state.pick.join(","));
+      if (DM && state.simSeed && state.simSeed !== DM.meta.seed) q.set("seed", String(state.simSeed));
       if (state.bidRatio !== BID_DEF) q.set("bid", state.bidRatio);
-      if (state.dollarView !== "total") q.set("dollars", state.dollarView);
+      if (state.dollarView !== "bonus") q.set("dollars", state.dollarView);
       return "#/diamond" + (q.toString() ? "?" + q.toString() : "");
     }
     if (state.view === "directory") {
@@ -2020,13 +2122,22 @@
       state.ruleState = S.states[st] ? st : "";
       const bd = parseFloat(q.get("bid"));
       if (q.get("bid") != null && isFinite(bd)) state.bidRatio = Math.max(BID_MIN, Math.min(BID_MAX, Math.round(bd * 2) / 2));
-      if (["bonus", "rebate", "total"].indexOf(q.get("dollars")) >= 0) state.dollarView = q.get("dollars");
-      if (state.view === "stars" && STARS_METRICS[q.get("metric")]) state.starsMetric = q.get("metric");
+      const dvq = q.get("dollars");
+      state.dollarView = (dvq === "rebate" || dvq === "bonus") ? dvq : "bonus";
+      if (state.view === "stars") {
+        if (STARS_METRICS[q.get("metric")]) state.starsMetric = q.get("metric");
+        const mm = q.get("mtm");
+        state.mtm = ["omit", "1", "3", "5"].indexOf(mm) >= 0 ? mm : "omit";
+      }
       if (state.view === "diamond") {
         if (DIA_METRICS[q.get("metric")]) state.diaMetric = q.get("metric");
         state.diaParent = q.get("parent") || "";
         const oo = (q.get("optout") || "").split(",").map(s => s.trim().toUpperCase()).filter(s => ELIG_STATES.indexOf(s) >= 0).sort();
         if (JSON.stringify(oo) !== JSON.stringify(state.optOut)) { state.optOut = oo; state.simRun = null; state._needRun = oo.length > 0; }
+        const pk = (q.get("pick") || "").split(",").map(s => s.trim().toUpperCase()).filter(s => ELIG_STATES.indexOf(s) >= 0);
+        state.pick = [...new Set(pk)].slice(0, 12);
+        const sdNum = parseInt(q.get("seed"), 10);
+        if (Number.isFinite(sdNum) && sdNum > 0) state.simSeed = sdNum;
       }
     } else if (state.view === "directory") {
       state.dirQ = q.get("q") || "";

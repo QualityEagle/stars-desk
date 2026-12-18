@@ -306,3 +306,36 @@ th sup.fn a { color: inherit; }
 @media print { sup.fn a { color: inherit; } .rebctl { display: none; } }
 
 .nw { white-space: nowrap; }
+
+/* ---- Diamond tab: reordered layout and dollar controls attached to the state comparison ---- */
+.pickcard { border-top: 3px solid var(--navy); }
+.dcmp { position: relative; }
+.dcmp-title { margin-bottom: 10px; }
+.dcmp-title .pickstate-h { font-size: 22px; margin: 4px 0 6px; color: var(--navy); }
+.dcmp-title p { max-width: 900px; margin: 6px 0 12px; }
+.dctl { position: sticky; top: var(--sticktop, 119px); z-index: 12; background: #f7f9fc; border: 1px solid var(--line2); border-top: 3px solid var(--navy); border-radius: var(--radius); padding: 10px 16px 8px; margin: 0 0 4px; box-shadow: 0 6px 16px rgba(15,27,45,.10); }
+.dctl-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 32px; }
+.dctl .bidbox label, .dctl-view > span { font-size: 12px; font-weight: 600; color: var(--ink2); }
+.dctl .bidrow { margin-top: 4px; }
+.dctl .bidrow input[type=range] { width: 260px; }
+.dctl-note { font-size: 12px; color: var(--muted); margin: 6px 0 0; line-height: 1.4; }
+.dctl-note b { color: var(--ink2); }
+.dctl-note-m { display: none; }
+.dcmp .kpis { margin-top: 14px; }
+.oopanel { border-left: 4px solid var(--gold); background: #fffdf7; margin-bottom: -6px; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.oopanel + .card { border-top: 3px solid var(--gold); border-top-left-radius: 0; border-top-right-radius: 0; }
+.oopanel-h { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+.oopanel-h h3 { margin-bottom: 4px; }
+#dnational { border-top: 2px solid var(--line2); padding-top: 18px; margin-top: 40px; }
+@media (max-width: 900px) {
+  .dctl { top: 0; padding: 8px 10px 6px; }
+  .dctl-row { gap: 6px 12px; align-items: center; }
+  .dctl .toggle button { padding: 6px 8px; font-size: 12px; }
+  .dctl .bidbox label .muted, .dctl-bid .bidrow > .muted { display: none; }
+  .dctl .bidrow { gap: 6px; }
+  .dctl .bidrow input[type=range] { width: 120px; max-width: 36vw; }
+  .dctl .bidnum input { width: 60px; padding: 4px 6px; }
+  .dctl-note { display: none; }
+  .dctl-note-m { display: block; font-size: 11.5px; color: var(--muted); margin: 4px 0 0; }
+}
+@media print { .dctl { position: static; box-shadow: none; } }

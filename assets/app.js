@@ -210,6 +210,41 @@
     if (b) b.addEventListener("click", () => set(BID_DEF, "bidr"));
   }
 
+
+  // Diamond tab: dollar controls attached to the state-comparison header (same ids as the Stars rebate card; only one tab renders at a time)
+  function diamondDollarBar() {
+    if (!RT) return "";
+    const m = RT.meta;
+    const seg = ["bonus", "rebate"].map(k => '<button type="button" data-dv="' + k + '" class="' + (state.dollarView === k ? "on" : "") + '" aria-pressed="' + (state.dollarView === k) + '">' + DV_LABEL[k] + "</button>").join("");
+    return '<div class="dctl" id="rebcard" role="group" aria-label="Dollar controls for the state rankings"><div class="dctl-row">' +
+      '<div class="cl dctl-view"><span>Dollar columns in the tables below</span><div class="toggle" role="group" aria-label="Dollar columns">' + seg + "</div></div>" +
+      '<div class="bidbox dctl-bid"><label for="bidr">Bid ratio <span class="muted">(bid as % of 2027 benchmark)</span></label><div class="bidrow"><span class="muted small">70%</span><input type="range" id="bidr" min="' + BID_MIN + '" max="' + BID_MAX + '" step="0.5" value="' + state.bidRatio + '" aria-describedby="bidnote"><span class="muted small">110%</span>' +
+      '<span class="bidnum"><input type="number" id="bidn" min="' + BID_MIN + '" max="' + BID_MAX + '" step="0.5" value="' + state.bidRatio + '" aria-label="Bid ratio, percent of benchmark"> %</span>' +
+      (state.bidRatio !== BID_DEF ? '<button type="button" class="ghost" id="bidreset">Reset to ' + BID_DEF + "%</button>" : "") + "</div></div></div>" +
+      '<p class="dctl-note" id="bidnote">Showing <b>' + DV_LABEL[state.dollarView] + "</b>" + (state.dollarView === "bonus" ? "" : " at a " + fmtBid(state.bidRatio) + " fixed bid ratio") + ". Benchmark bonus adjustments and estimated beneficiary rebates are shown separately (never summed): rebates already capture 50%–70% of benchmark increases when bids are below benchmarks." + fn("rebmethod") + " Default " + BID_DEF + "%: MedPAC estimates 2026 MA bids averaged 77% of benchmarks (<a href='" + m.bidUrl + "'>July 2026 Data Book, Chart 9-7</a>)." + (state.dollarView === "rebate" ? " Actual plan bids vary and are not public." : "") + "</p>" +
+      '<p class="dctl-note-m">' + DV_LABEL[state.dollarView] + (state.dollarView === "bonus" ? "" : " at " + fmtBid(state.bidRatio) + " bid ratio") + " · shown separately, never summed" + fn("rebmethod") + "</p></div>";
+  }
+  // Diamond tab: national rebate KPIs, moved to the national section; the controls live in the state-comparison header above
+  function nationalRebateCard() {
+    if (!RT) return "";
+    const n = natReb();
+    const m = RT.meta;
+    return '<div class="card mt rebcard" id="rebnational"><div class="kicker">National rebate estimate · fixed-bid scenario (shown separately from benchmark bonus)</div>' +
+      "<h3>At fixed bids of " + fmtBid(state.bidRatio) + " of 2027 benchmarks" + fn("bidratio") + ", estimated rebates" + fn("rebate") + " are " + money(n.t27) + "/yr today and " + money(n.t30) + "/yr under proposed 2030 Star Ratings, and " + money(n.adv) + "/yr expected in the illustrative CY2032 ADVaNCE scenario</h3>" +
+      '<p class="small muted">Benchmark bonus adjustments and estimated beneficiary rebates are shown separately (never summed). Default ' + BID_DEF + "%: MedPAC estimates 2026 MA bids averaged 77% of benchmarks (<a href='" + m.bidUrl + "'>July 2026 Data Book, Chart 9-7</a>). Rebates are a fixed-bid scenario estimate" + fn("rebmethod") + " averaging $" + Math.round(n.t27 / (m.members * 12)) + " PMPM today; actual plan bids vary and are not public. To change the bid ratio or the dollar view, use the <a href='#rebcard' data-jump='rebcard'>dollar controls above the state rankings</a>.</p>" +
+      '<div class="kpis">' + kpi("Est. rebate today", moneyFull(n.t27), "2027 Star Ratings rebate shares" + fn("rebshare")) +
+      kpi("Est. rebate, 2030 Star Ratings", moneyFull(n.t30), "<span class='" + clsChg(chg(n.t30, n.t27)) + "'>" + fmtChg(chg(n.t30, n.t27)) + "</span> vs today") +
+      kpi("Est. rebate, CY2032 ADVaNCE scenario", moneyFull(n.adv), "Expected across simulated draws" + fn("ifpicked") + " · <span class='" + clsChg(chg(n.adv, n.t30)) + "'>" + fmtChg(chg(n.adv, n.t30)) + "</span> vs 2030 Stars") + "</div>" +
+      srcLine("<a href='" + m.ratebookUrl + "'>CMS CY2027 MA Rate Book &amp; Calculation Data (Risk2027.csv)</a> county FFS rates, Pre-ACA statutory caps, and double-bonus flags; CMS county enrollment; <a href='" + m.bidUrl + "'>MedPAC July 2026 Data Book</a>; 42 CFR 422.258 and 422.266; proposed § 516.230(b)-(c) and § 516.600(j)(2).") + "</div>";
+  }
+  function dsnpOptOutPanel(opt) {
+    const optChips = ELIG_STATES.map(s => { const on = opt.indexOf(s) >= 0; return '<button type="button" class="chip' + (on ? " on warnchip" : "") + '" data-oo="' + s + '" aria-pressed="' + on + '" title="' + esc(stateName(s)) + '">' + s + "</button>"; }).join("");
+    return '<div class="card mt oopanel" id="dsnpopt"><div class="oopanel-h"><div><div class="kicker">D-SNP cohort setting · State Medicaid D-SNP opt-outs</div><h3>Toggle states whose Medicaid agency opts all D-SNPs out</h3></div>' +
+      "<span class='muted small oostat'>" + (opt.length ? opt.length + " state" + (opt.length === 1 ? "" : "s") + " opted out: " + opt.join(", ") : "None opted out (default)") + "</span></div>" +
+      "<p class='small muted'>These toggles change the D-SNP rankings directly below. Under proposed § 516.100(c)" + fn("optout") + ", a State Medicaid Director can opt every D-SNP in a selected state out of the model; those D-SNPs stay on Star Ratings. CMS would announce opt-outs in October 2027. Changing a toggle re-runs the 10,000 draws in this browser.</p>" +
+      '<div class="chips">' + optChips + '</div><div class="mt-s"><button type="button" class="ghost" id="ooclr"' + (opt.length ? "" : " disabled") + ">Clear opt-outs</button></div></div>";
+  }
+
   // ---- Footnotes and definitions ----
   const GLOSS = {
     ma: ["MA", "Medicare Advantage: private plans that cover Medicare Part A and Part B benefits in place of original Medicare."],
@@ -1688,15 +1723,26 @@
     const ccsv = [["Contract", "Name", "Parent", "2027 overall", "Diamond eligibility", "Treatment", "Plan mix Dec 2026 (published cells)", "In CY2027 landscape"]];
     local.forEach(c => ccsv.push([c.id, c.name, c.parent, c.ov27, dClass(c.id).label, dClass(c.id).treat, mixText(c.id), DCON[c.id] && DCON[c.id].in27 ? "yes" : "no"]));
     const splitN = local.filter(c => { const d = DCON[c.id]; return d && d.mix && d.mix.D && (d.mix.G || d.mix.C) && !d.egwp27; }).length;
-    const optChips = ELIG_STATES.map(s => { const on = opt.indexOf(s) >= 0; return '<button type="button" class="chip' + (on ? " on warnchip" : "") + '" data-oo="' + s + '" aria-pressed="' + on + '" title="' + esc(stateName(s)) + '">' + s + "</button>"; }).join("");
     const hist = histogram(nat);
 
     main.innerHTML =
       "<div class='kicker'>Diamond Ratings · Illustrative CY2032 ADVaNCE MA scenario (12 simulated states)</div>" +
       "<h1>Illustrative CY2032 Diamond scenario shifts benchmark bonus adjustments by about " + (mean >= p30 ? "+" : "−") + money(Math.abs(mean - p30)) + "/yr vs. proposed 2030 Star Ratings</h1>" +
       "<p class='lede'>Under <a href='" + RULE_URL + "'>" + RULE_CITE + "</a> (proposed 42 CFR part 516), ADVaNCE MA" + fn("advance") + " participation and double-bonus elimination begin in <b>CY 2029</b>, transitional QBP payments continue in <b>CY 2029–2031</b>, first Diamond Ratings display in <b>CY 2031</b> (MY 2029), and first Diamond-based payments begin in <b>CY 2032</b> (§ 516.200(b)–(c)). In 12 simulated states" + fn("picked") + " (CMS has not announced the states), each parent organization is scored within its state and cohort" + fn("cohort") + " (General Enrollment or D-SNP" + fn("snp") + ") and paid on relative Diamond score distance from the state-cohort min/max (3+ orgs). EGWP" + fn("egwp") + ", I-SNP, MSA, and regional PPO" + fn("types") + " plans remain on Star Ratings (§ 516.100(b)(2)).</p>" +
+      '<div class="card mt pickcard"><div class="kicker">Scenario · Build a 12-state set</div><h3>' + (scenario ? "Your 12 states: national bonus " + money(scenario.nat.mean) + " (" + fmtChg(chg(scenario.nat.mean, today)) + " vs today)" : "Choose 2 from each of groups 1–5 and 1 from each of groups 6–7") + "</h3>" + groups +
+      '<div class="mt-s"><button type="button" class="ghost" id="prand">Random eligible draw</button> <button type="button" class="ghost" id="pclr">Clear</button> <span class="muted small">' + (scenario ? "The scenario column and parent table show this one draw." : (12 - state.pick.length) + " more to pick") + "</span></div></div>" +
+      '<div class="sect"><div class="kicker">By state</div><h2>Picked versus not picked, state by state</h2></div>' +
+      '<div class="grid-2"><div class="card"><div class="mh"><label class="inline">Map shows <select id="dm">' + Object.entries(DIA_METRICS).map(([k, m]) => '<option value="' + k + '">' + esc(m.label) + "</option>").join("") + '</select></label><span class="muted small">Select a state</span></div>' + stateMap(state.diaMetric, M, M.label) + ruleLegend(state.diaMetric) + srcLine("Alaska (fewer than 1,000 eligible enrollees) and the territories are not eligible (§ 516.100(e)).") + "</div>" +
+      '<div class="card"><div class="mh"><h3>All states</h3>' + csvBtn(downloadName("diamond-states"), csv) + "</div><div class='tw' style='max-height:560px'><table><thead><tr>" + sortHead("state", "State") + sortHead("p", "Chance" + fn("chance"), 1) + sortHead("d27", "Today", 1) + sortHead("c30", "Not picked", 1) + sortHead("adv", "If picked" + fn("ifpicked"), 1) + (scenario ? "<th class='r'>Your Diamond scenario</th>" : "") + sortHead("dsh", "D-SNP share", 1) + "</tr></thead><tbody>" +
+      list.map(r => {
+        const c30 = chg(r.d30, r.d27);
+        const cad = r.adv ? chg(r.adv.mean, r.d27) : null;
+        return "<tr class='click" + (r.st === state.ruleState ? " sel" : "") + "' data-rs='" + r.st + "' tabindex='0'><td>" + esc(r.name) + (r.picked ? " <span class='pill'>Picked</span>" : "") + (opt.indexOf(r.st) >= 0 ? " <span class='pill warn'>D-SNP opt-out</span>" : "") + "<div class='muted'>" + (r.eligible ? "Group " + r.group : "Not eligible") + "</div></td><td class='r'>" + (r.eligible ? (100 * r.pick[0] / r.pick[1]).toFixed(1) + "%" : "—") + "</td><td class='r'>" + money(r.d27) + "</td><td class='r'>" + money(r.d30) + " <span class='" + clsChg(c30) + "'>" + fmtChg(c30) + "</span></td><td class='r'>" + (r.adv ? money(r.adv.mean) + " <span class='" + clsChg(cad) + "'>" + fmtChg(cad) + "</span><div class='muted'>" + money(r.adv.p5) + " – " + money(r.adv.p95) + "</div>" : "—") + "</td>" +
+          (scenario ? "<td class='r'><b>" + money(r.sc) + "</b></td>" : "") + "<td class='r'>" + pct(r.coh.dShare) + "</td></tr>";
+      }).join("") + "</tbody></table></div></div></div>" +
+      diaParentSection(scenario) +
+      '<div class="sect" id="dnational"><div class="kicker">National impacts</div><h2>National Diamond Ratings picture, eligibility, and rebate estimate</h2></div>' +
       limitsPanel("Methodology limits &amp; disclosures", LIMITS_DIAMOND) +
-      (stale || state.simBusy ? '<div class="note status" role="status">' + (state.simBusy ? "Re-running 10,000 draws with " + opt.length + " D-SNP opt-out" + (opt.length === 1 ? "" : "s") + "… figures below update when it finishes." : "Opt-outs changed. Figures below are from the previous run.") + '<div class="prog" id="prog"><div></div></div></div>' : "") +
       '<div class="kpis">' +
       kpi("Benchmark bonus today" + fn("qbp"), moneyFull(today), "2027 Star Ratings · CY2027 county rates" + fn("illus")) +
       kpi("Proposed 2030 Star Ratings counterfactual", moneyFull(p30), "<span class='neg'>" + fmtChg(chg(p30, today)) + "</span> vs today · no ADVaNCE") +
@@ -1717,24 +1763,8 @@
       "<div class='legend'><span><i style='background:var(--navy)'></i>General Enrollment " + num(sm.G) + "</span><span><i style='background:var(--accent)'></i>D-SNP " + num(sm.D) + "</span><span><i style='background:var(--hn)'></i>Outside the model " + num(sm.X) + "</span></div>" +
       '<div class="mh mt-s"><span class="muted small">Look up any contract in the Directory or on its contract page.</span>' + csvBtn(downloadName("diamond-eligibility"), ccsv) + "</div>" +
       srcLine("CMS CPSC enrollment Dec 2026; CMS SNP Comprehensive Report Dec 2026; CMS CY2027 Landscape (Dec 14, 2026 refresh); proposed § 516.100(b), § 516.5, § 516.150(b)(2).") + "</div></div>" +
-      '<div class="grid-2 mt"><div class="card"><div class="kicker">Scenario · State Medicaid D-SNP opt-outs</div><h3>Toggle states whose Medicaid agency opts all D-SNPs out</h3>' +
-      "<p class='small muted'>Under proposed § 516.100(c)" + fn("optout") + ", a State Medicaid Director can opt every D-SNP in a selected state out of the model; those D-SNPs stay on Star Ratings. CMS would announce opt-outs in October 2027. Changing a toggle re-runs the 10,000 draws in this browser.</p>" +
-      '<div class="chips">' + optChips + '</div><div class="mt-s"><button type="button" class="ghost" id="ooclr"' + (opt.length ? "" : " disabled") + ">Clear opt-outs</button> <span class='muted small'>" + (opt.length ? opt.length + " state" + (opt.length === 1 ? "" : "s") + " opted out: " + opt.join(", ") : "None opted out (default)") + "</span></div></div>" +
-      '<div class="card"><div class="kicker">Scenario · Build a 12-state set</div><h3>' + (scenario ? "Your 12 states: national bonus " + money(scenario.nat.mean) + " (" + fmtChg(chg(scenario.nat.mean, today)) + " vs today)" : "Choose 2 from each of groups 1–5 and 1 from each of groups 6–7") + "</h3>" + groups +
-      '<div class="mt-s"><button type="button" class="ghost" id="prand">Random eligible draw</button> <button type="button" class="ghost" id="pclr">Clear</button> <span class="muted small">' + (scenario ? "The scenario column and parent table show this one draw." : (12 - state.pick.length) + " more to pick") + "</span></div></div></div>" +
-      '<div class="sect"><div class="kicker">By state</div><h2>Picked versus not picked, state by state</h2></div>' +
-      '<div class="grid-2"><div class="card"><div class="mh"><label class="inline">Map shows <select id="dm">' + Object.entries(DIA_METRICS).map(([k, m]) => '<option value="' + k + '">' + esc(m.label) + "</option>").join("") + '</select></label><span class="muted small">Select a state</span></div>' + stateMap(state.diaMetric, M, M.label) + ruleLegend(state.diaMetric) + srcLine("Alaska (fewer than 1,000 eligible enrollees) and the territories are not eligible (§ 516.100(e)).") + "</div>" +
-      '<div class="card"><div class="mh"><h3>All states</h3>' + csvBtn(downloadName("diamond-states"), csv) + "</div><div class='tw' style='max-height:560px'><table><thead><tr>" + sortHead("state", "State") + sortHead("p", "Chance" + fn("chance"), 1) + sortHead("d27", "Today", 1) + sortHead("c30", "Not picked", 1) + sortHead("adv", "If picked" + fn("ifpicked"), 1) + (scenario ? "<th class='r'>Your Diamond scenario</th>" : "") + sortHead("dsh", "D-SNP share", 1) + "</tr></thead><tbody>" +
-      list.map(r => {
-        const c30 = chg(r.d30, r.d27);
-        const cad = r.adv ? chg(r.adv.mean, r.d27) : null;
-        return "<tr class='click" + (r.st === state.ruleState ? " sel" : "") + "' data-rs='" + r.st + "' tabindex='0'><td>" + esc(r.name) + (r.picked ? " <span class='pill'>Picked</span>" : "") + (opt.indexOf(r.st) >= 0 ? " <span class='pill warn'>D-SNP opt-out</span>" : "") + "<div class='muted'>" + (r.eligible ? "Group " + r.group : "Not eligible") + "</div></td><td class='r'>" + (r.eligible ? (100 * r.pick[0] / r.pick[1]).toFixed(1) + "%" : "—") + "</td><td class='r'>" + money(r.d27) + "</td><td class='r'>" + money(r.d30) + " <span class='" + clsChg(c30) + "'>" + fmtChg(c30) + "</span></td><td class='r'>" + (r.adv ? money(r.adv.mean) + " <span class='" + clsChg(cad) + "'>" + fmtChg(cad) + "</span><div class='muted'>" + money(r.adv.p5) + " – " + money(r.adv.p95) + "</div>" : "—") + "</td>" +
-          (scenario ? "<td class='r'><b>" + money(r.sc) + "</b></td>" : "") + "<td class='r'>" + pct(r.coh.dShare) + "</td></tr>";
-      }).join("") + "</tbody></table></div></div></div>" +
-      rebateCard("diamond") +
-      diaParentSection(scenario) +
+      nationalRebateCard() +
       parentDrill(scenario);
-
     const dm = document.getElementById("dm");
     dm.value = state.diaMetric;
     dm.addEventListener("change", e => { state.diaMetric = e.target.value; render(false); });
@@ -1752,11 +1782,12 @@
       render(true);
     }));
     main.querySelectorAll("[data-oo]").forEach(b => b.addEventListener("click", () => {
+      keepOptOutAnchor();
       const s = b.dataset.oo;
       state.optOut = state.optOut.indexOf(s) >= 0 ? state.optOut.filter(x => x !== s) : state.optOut.concat([s]).sort();
       onOptOutChange();
     }));
-    document.getElementById("ooclr").addEventListener("click", () => { state.optOut = []; onOptOutChange(); });
+    document.getElementById("ooclr").addEventListener("click", () => { keepOptOutAnchor(); state.optOut = []; onOptOutChange(); });
     document.getElementById("prand").addEventListener("click", () => {
       state.pick = [];
       S.meta.groups.forEach(([, sts, k]) => {
@@ -1785,6 +1816,21 @@
     main.querySelectorAll("tr[data-rs2]").forEach(r => r.addEventListener("click", () => { state.ruleState = r.dataset.rs2; render(false); const el = document.getElementById("dpar"); if (el) el.scrollIntoView({ block: "start" }); }));
     main.querySelectorAll("[data-goparent]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); state.diaParent = a.dataset.goparent; render(false); const el = document.getElementById("pdrill"); if (el) el.scrollIntoView({ block: "start" }); }));
     bindCsv(main);
+  }
+  // Keep the D-SNP opt-out panel where it was on screen when a toggle re-renders the page (and again when the re-run finishes)
+  let ooAnchor = null;
+  function keepOptOutAnchor() {
+    const el = document.getElementById("dsnpopt");
+    ooAnchor = el ? { top: el.getBoundingClientRect().top, until: Date.now() + 60000 } : null;
+  }
+  function restoreOptOutAnchor() {
+    if (!ooAnchor) return;
+    if (Date.now() > ooAnchor.until) { ooAnchor = null; return; }
+    const el = document.getElementById("dsnpopt");
+    if (!el) { ooAnchor = null; return; }
+    const d = el.getBoundingClientRect().top - ooAnchor.top;
+    if (Math.abs(d) > 1) window.scrollBy(0, d);
+    if (!state.simBusy) ooAnchor = null;
   }
   function onOptOutChange() {
     state.simRun = null;
@@ -1869,31 +1915,39 @@
   function diaParentSection(scenario) {
     const ab = state.ruleState;
     const st = S.states[ab];
-    if (!st) return '<div class="card mt pickstate-card" id="dpar"><div class="kicker">Parent organization rankings by state</div>' +
-      '<h2 class="pickstate-h">Choose a state to see how its parent organizations rank under Diamond Ratings</h2>' +
-      "<p>Pick a state below, or click one on the map or in the table above. You’ll see its parent organizations ranked from highest to lowest within each cohort (General Enrollment and D-SNP), with Diamond scores, in-state rank, and the bonus today, under the proposed 2030 Star Ratings, and if the state is picked for ADVaNCE MA.</p>" +
-      '<label class="pickstate-label">State ' + stateSelectHtml("dstate", "") + "</label></div>";
+    const optList = state.optOut;
+    const stale = optList.length && (!state.simRun || JSON.stringify(state.simRun.optOut || []) !== JSON.stringify(optList.slice().sort()));
+    const opt = optList;
+    const statusHtml = (stale || state.simBusy ? '<div class="note status" role="status">' + (state.simBusy ? "Re-running 10,000 draws with " + opt.length + " D-SNP opt-out" + (opt.length === 1 ? "" : "s") + "… figures below update when it finishes." : "Opt-outs changed. Figures below are from the previous run.") + '<div class="prog" id="prog"><div></div></div></div>' : "");
+    const head = '<div class="dcmp" id="dcmp"><div class="sect dcmp-title" id="dpar"><div class="kicker">State comparison · Parent organization rankings by state</div>' +
+      (st ? "<div class='mh'><h2>" + esc(st.name) + ": " + S.units.filter(u => u.st === ab).length + " parent organizations compete in " + (stateCohort(ab).d ? "two cohorts" : "one cohort") + "</h2><label class='inline pickstate-label'>Change state " + stateSelectHtml("dstate", ab) + "</label></div>"
+        : "<h2 class='pickstate-h'>Choose a state to see how its parent organizations rank under Diamond Ratings</h2><p class='muted'>Pick a state here, or click one on the map or in the All states table above. You’ll see its parent organizations ranked from highest to lowest within each cohort (General Enrollment and D-SNP), with Diamond scores, in-state rank, and dollars today, under the proposed 2030 Star Ratings, and if the state is picked for ADVaNCE MA.</p><label class='pickstate-label'>State " + stateSelectHtml("dstate", "") + "</label>") +
+      "</div>" + diamondDollarBar();
+    const tail = "</div>";
+    if (!st) return head + statusHtml + dsnpOptOutPanel(optList) + tail;
     const here = scenario && state.pick.indexOf(ab) >= 0;
-    const opt = state.optOut.indexOf(ab) >= 0;
-    const rows = S.units.filter(u => u.st === ab);
+    const optedOut = state.optOut.indexOf(ab) >= 0;
     const a = advOf(ab);
-    const coh = stateCohort(ab);
     const rest = Object.entries(DREST).filter(([k, r]) => k.slice(k.lastIndexOf("|") + 1) === ab && r.mem > 0);
     const restHtml = rest.length ? "<p class='muted small mt-s'>Outside the model (ineligible plans, which stay on Star Ratings): " + rest.map(([k, r]) => esc(k.slice(0, k.lastIndexOf("|"))) + " (" + num(r.mem) + " members)").join(", ") + ".</p>" : "";
     const sR27 = stReb(ab, 27), sR30 = stReb(ab, 30), sRA = st.eligible ? stRebAdv(ab, here ? scenario : null) : null;
     const sB = here ? (scenario.states[ab] ? scenario.states[ab][1] : null) : a ? a.mean : null;
     const K27 = dv(st.d27, sR27), K30 = dv(st.d30, sR30), KA = sB == null ? null : dv(sB, sRA);
-    return '<div class="sect" id="dpar"><div class="kicker">Parent organization rankings · ' + esc(st.name) + "</div><div class='mh'><h2>" + esc(st.name) + ": " + rows.length + " parent organizations compete in " + (coh.d ? "two cohorts" : "one cohort") + "</h2><label class='inline pickstate-label'>Change state " + stateSelectHtml("dstate", ab) + "</label></div></div>" +
-      '<div class="kpis">' + kpi(dvShort() + " today", moneyFull(K27), st.parents + " parents · " + num(st.mem) + " members") +
+    return head +
+      '<div class="kpis mt">' + kpi(dvShort() + " today", moneyFull(K27), st.parents + " parents · " + num(st.mem) + " members") +
       kpi(dvShort() + ", 2030 Star Ratings", moneyFull(K30), "<span class='" + clsChg(chg(K30, K27)) + "'>" + fmtChg(chg(K30, K27)) + "</span> vs today · not picked") +
       kpi(here ? "Your scenario (picked)" : dvShort() + ", if picked" + fn("ifpicked"), KA == null ? "—" : moneyFull(KA), here ? "One draw" : a ? (state.dollarView === "bonus" ? "90% of draws " : "Bonus part, 90% of draws ") + money(a.p5) + " – " + money(a.p95) : "Not eligible") +
-      kpi("Chance picked" + fn("chance"), st.eligible ? (100 * st.pick[0] / st.pick[1]).toFixed(1) + "%" : "—", pickLabel(st) + (opt ? " · D-SNPs opted out" : "")) + "</div>" +
-      cohortRankTable(ab, "G", here ? scenario : null, here, opt) +
-      cohortRankTable(ab, "D", here ? scenario : null, here, opt) +
+      kpi("Chance picked" + fn("chance"), st.eligible ? (100 * st.pick[0] / st.pick[1]).toFixed(1) + "%" : "—", pickLabel(st) + (optedOut ? " · D-SNPs opted out" : "")) + "</div>" +
+      cohortRankTable(ab, "G", here ? scenario : null, here, optedOut) +
+      statusHtml +
+      dsnpOptOutPanel(optList) +
+      cohortRankTable(ab, "D", here ? scenario : null, here, optedOut) +
       restHtml +
       "<p class='muted small'>Rank 1 is the highest Diamond score in the cohort. Ranks use each organization’s average Diamond score " + (here ? "in your scenario" : "across the draws in which the state is picked") + "; the “Rank range across draws” column shows how far its rank moved from draw to draw, because Diamond scores are rescaled against whichever 12 states are picked. Organizations with the same Diamond score share a rank. Within a state and cohort, three or more scored organizations are spread from 0 to 5 bonus points; two organizations split or tie depending on how close their Diamonds are; a lone organization gets 5 points if it is at or above the cohort’s enrollment-weighted average across picked states (§ 516.230(b)). Fewer than 500 members in a cohort and state is low enrollment (§ 516.5): fixed +3.5 points. Ineligible plans keep the 2030 Star Ratings bonus.</p>" +
-      srcLine("Stars Desk simulation; " + RULE_CITE + "; CMS 2027 Star Ratings; CMS enrollment Oct and Dec 2026.");
+      srcLine("Stars Desk simulation; " + RULE_CITE + "; CMS 2027 Star Ratings; CMS enrollment Oct and Dec 2026.") +
+      tail;
   }
+
   function parentDrill(scenario) {
     const opts = Object.keys(DPI).map(p => { let m = 0; S.units.forEach(u => { if (u.parent.trim() === p) m += u.mem; }); return [p, m]; }).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);
     const p = state.diaParent;
@@ -2192,6 +2246,7 @@
       lastPlace = place;
     }
     if (state._needRun && state.view === "diamond") { state._needRun = false; runSim(false); }
+    if (state.view === "diamond") restoreOptOutAnchor(); else ooAnchor = null;
   }
 
   const qInput = document.getElementById("q");
